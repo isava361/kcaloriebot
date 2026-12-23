@@ -34,10 +34,27 @@ EARLIEST_DIARY_DATE = date(2020, 1, 1)
 
 UNIT_100G = "100g"
 UNIT_SERVING = "serving"
+NUTRIENT_LABELS = {
+    "calories": "Калории",
+    "protein": "Белки",
+    "fat": "Жиры",
+    "carbs": "Углеводы",
+}
 
 
 class ValidationError(ValueError):
-    """Raised when user-provided domain data is invalid."""
+    """Raised when user-provided domain data is invalid.
+
+    The text is shown to the user as is, by the bot and by the Mini App.
+    """
+
+
+class AmbiguousQuickAdd(ValidationError):
+    """A quick add whose calorie number is probably something else.
+
+    The text explains how to write it unambiguously; a caller that can ask
+    Claude about the message may do that instead of showing it.
+    """
 
 
 class StateConflict(RuntimeError):
@@ -200,6 +217,16 @@ class PeriodBounds:
     end_local_date: date
 
 
+def _label(name: str) -> str:
+    """The Russian name of a nutrient given by its key, in any letter case."""
+    return NUTRIENT_LABELS.get(name.lower(), name)
+
+
+def _limit(value: float) -> str:
+    """A round limit for messages: 10 000."""
+    return f"{value:,.0f}".replace(",", " ")
+
+
 def _parse_finite(text: str, label: str) -> float:
     normalized = text.strip()
     if "," in normalized and "." not in normalized:
@@ -207,68 +234,66 @@ def _parse_finite(text: str, label: str) -> float:
     try:
         value = float(normalized)
     except ValueError as exc:
-        raise ValidationError(f"{label} must be a number.") from exc
+        raise ValidationError(f"{_label(label)}: введите число.") from exc
     if not math.isfinite(value):
-        raise ValidationError(f"{label} must be finite.")
+        raise ValidationError(f"{_label(label)}: такое число не подходит.")
     return value
 
 
 def check_calories_per_100g(value: float) -> float:
     if not math.isfinite(value):
-        raise ValidationError("Calories must be finite.")
+        raise ValidationError("Калории: такое число не подходит.")
     if value < 0:
-        raise ValidationError("Calories cannot be negative.")
+        raise ValidationError("Калории не могут быть отрицательными.")
     if value >= SQLITE_REAL_LIMIT:
-        raise ValidationError("Calories are too large to store.")
+        raise ValidationError("Калории: слишком большое число.")
     if value > MAX_CALORIES_PER_100G:
         raise ValidationError(
-            f"Calories must be no more than {MAX_CALORIES_PER_100G:.0f} per 100g."
+            f"Калории: не больше {_limit(MAX_CALORIES_PER_100G)} на 100 г."
         )
     return value
 
 
 def check_serving_grams(value: float) -> float:
     if not math.isfinite(value) or value <= 0:
-        raise ValidationError("Grams must be greater than zero.")
+        raise ValidationError("Вес еды должен быть больше нуля.")
     if value >= SQLITE_REAL_LIMIT:
-        raise ValidationError("Grams are too large to store.")
+        raise ValidationError("Вес еды: слишком большое число.")
     if value > MAX_SERVING_GRAMS:
-        raise ValidationError(
-            f"Serving weight must be no more than {MAX_SERVING_GRAMS:.0f} grams."
-        )
+        raise ValidationError(f"Вес еды: не больше {_limit(MAX_SERVING_GRAMS)} г.")
     return value
 
 
 def check_macro(value: float, label: str) -> float:
     if not math.isfinite(value) or not 0 <= value <= 100:
-        raise ValidationError(f"{label} must be between 0 and 100 grams per 100g.")
+        raise ValidationError(f"{_label(label)}: от 0 до 100 г на 100 г.")
     return value
 
 
 def check_daily_goal(value: float) -> float:
     if not math.isfinite(value) or value <= 0:
-        raise ValidationError("Daily goal must be greater than zero.")
+        raise ValidationError("Цель по калориям должна быть больше нуля.")
     if value > MAX_DAILY_GOAL_KCAL:
         raise ValidationError(
-            f"Daily goal must be no more than {MAX_DAILY_GOAL_KCAL:.0f} kcal."
+            f"Цель по калориям: не больше {_limit(MAX_DAILY_GOAL_KCAL)} ккал."
         )
     return value
 
 
 def check_servings(value: float) -> float:
     if not math.isfinite(value) or value <= 0:
-        raise ValidationError("Servings must be greater than zero.")
+        raise ValidationError("Количество порций должно быть больше нуля.")
     if value > MAX_SERVINGS:
-        raise ValidationError(f"Servings must be no more than {MAX_SERVINGS:.0f}.")
+        raise ValidationError(f"Количество порций: не больше {_limit(MAX_SERVINGS)}.")
     return value
 
 
 def check_calories_per_serving(value: float) -> float:
     if not math.isfinite(value) or value < 0:
-        raise ValidationError("Calories cannot be negative or non-finite.")
+        raise ValidationError("Калории не могут быть отрицательными.")
     if value > MAX_CALORIES_PER_SERVING:
         raise ValidationError(
-            f"Calories must be no more than {MAX_CALORIES_PER_SERVING:.0f} per serving."
+            f"Калории: не больше {_limit(MAX_CALORIES_PER_SERVING)} на порцию."
         )
     return value
 
@@ -276,8 +301,7 @@ def check_calories_per_serving(value: float) -> float:
 def check_macro_per_serving(value: float, label: str) -> float:
     if not math.isfinite(value) or not 0 <= value <= MAX_MACRO_PER_SERVING:
         raise ValidationError(
-            f"{label} must be between 0 and {MAX_MACRO_PER_SERVING:.0f} grams "
-            "per serving."
+            f"{_label(label)}: от 0 до {_limit(MAX_MACRO_PER_SERVING)} г на порцию."
         )
     return value
 
@@ -285,21 +309,21 @@ def check_macro_per_serving(value: float, label: str) -> float:
 def check_weight_kg(value: float) -> float:
     if not math.isfinite(value) or not MIN_WEIGHT_KG <= value <= MAX_WEIGHT_KG:
         raise ValidationError(
-            f"Weight must be between {MIN_WEIGHT_KG:.0f} and {MAX_WEIGHT_KG:.0f} kg."
+            f"Укажите вес от {MIN_WEIGHT_KG:.0f} до {MAX_WEIGHT_KG:.0f} кг."
         )
     return value
 
 
 def parse_calories(text: str) -> float:
-    return check_calories_per_100g(_parse_finite(text, "Calories"))
+    return check_calories_per_100g(_parse_finite(text, "calories"))
 
 
 def parse_servings(text: str) -> float:
-    return check_servings(_parse_finite(text, "Servings"))
+    return check_servings(_parse_finite(text, "Количество порций"))
 
 
 def parse_calories_per_serving(text: str) -> float:
-    return check_calories_per_serving(_parse_finite(text, "Calories"))
+    return check_calories_per_serving(_parse_finite(text, "calories"))
 
 
 def parse_macro_per_serving(text: str, label: str) -> float:
@@ -311,7 +335,7 @@ def parse_nutrient_value(text: str, label: str) -> float:
     enforced where the entry or favorite is updated."""
     value = _parse_finite(text, label)
     if value < 0:
-        raise ValidationError(f"{label} cannot be negative.")
+        raise ValidationError(f"{_label(label)}: число не может быть отрицательным.")
     return value
 
 
@@ -321,11 +345,11 @@ def parse_weight(text: str) -> float:
         if cleaned.lower().endswith(suffix):
             cleaned = cleaned[: -len(suffix)].strip()
             break
-    return check_weight_kg(_parse_finite(cleaned, "Weight"))
+    return check_weight_kg(_parse_finite(cleaned, "Вес"))
 
 
 def parse_grams(text: str) -> float:
-    return check_serving_grams(_parse_finite(text, "Grams"))
+    return check_serving_grams(_parse_finite(text, "Вес еды"))
 
 
 def parse_macro(text: str, label: str) -> float:
@@ -333,7 +357,7 @@ def parse_macro(text: str, label: str) -> float:
 
 
 def parse_daily_goal(text: str) -> float:
-    return check_daily_goal(_parse_finite(text, "Daily goal"))
+    return check_daily_goal(_parse_finite(text, "Цель по калориям"))
 
 
 GOAL_NUTRIENTS = ("calories", "protein", "fat", "carbs")
@@ -365,8 +389,7 @@ class Goals:
 def check_macro_goal(value: float, label: str) -> float:
     if not math.isfinite(value) or not 0 < value <= MAX_MACRO_GOAL_G:
         raise ValidationError(
-            f"{label} goal must be greater than 0 and no more than "
-            f"{MAX_MACRO_GOAL_G:.0f} g."
+            f"{_label(label)}: цель — больше 0 и не больше {_limit(MAX_MACRO_GOAL_G)} г."
         )
     return value
 
@@ -375,9 +398,9 @@ def check_goals(goals: Goals) -> Goals:
     if goals.calories is not None:
         check_daily_goal(goals.calories)
     for label, value in (
-        ("Protein", goals.protein),
-        ("Fat", goals.fat),
-        ("Carbs", goals.carbs),
+        ("protein", goals.protein),
+        ("fat", goals.fat),
+        ("carbs", goals.carbs),
     ):
         if value is not None:
             check_macro_goal(value, label)
@@ -385,8 +408,8 @@ def check_goals(goals: Goals) -> Goals:
 
 
 GOALS_FORMAT_HINT = (
-    "Send goals like 2000 p150 f70 c200: calories, then optional protein (p), "
-    "fat (f) and carbs (c) in grams. Use p0 to remove one macro goal."
+    "Напишите цели так: 2000 б150 ж70 у200 — калории, затем по желанию белки (б), "
+    "жиры (ж) и углеводы (у) в граммах. б0 убирает цель по белкам."
 )
 _GOAL_MACRO = re.compile(r"([pfcбжу])(\d+(?:[.,]\d+)?)")
 _GOAL_CALORIES = re.compile(r"(\d+(?:[.,]\d+)?)(kcal|cal|ккал|кал)?")
@@ -434,14 +457,14 @@ def parse_goals(text: str) -> dict[str, Optional[float]]:
             raise ValidationError(GOALS_FORMAT_HINT)
         if nutrient in changes:
             raise ValidationError(
-                f"Give the {nutrient} goal only once. {GOALS_FORMAT_HINT}"
+                f"{_label(nutrient)}: укажите цель один раз. {GOALS_FORMAT_HINT}"
             )
         value = _quick_add_float(raw)
         if nutrient == "calories":
             changes[nutrient] = check_daily_goal(value)
         else:
             changes[nutrient] = (
-                None if value == 0 else check_macro_goal(value, nutrient.title())
+                None if value == 0 else check_macro_goal(value, nutrient)
             )
         index += 1
     if not changes:
@@ -457,7 +480,7 @@ def parse_reminder_time(text: str) -> int:
         hour, minute = int(match.group(1)), int(match.group(2) or 0)
         if hour < 24 and minute < 60:
             return hour * 60 + minute
-    raise ValidationError("Enter the time as HH:MM in your local time, e.g. 21:00.")
+    raise ValidationError("Введите время в формате ЧЧ:ММ, например 21:00.")
 
 
 def minute_text(minute: int) -> str:
@@ -467,18 +490,18 @@ def minute_text(minute: int) -> str:
 def normalize_food_name(text: str) -> str:
     name = " ".join(text.split())
     if not name:
-        raise ValidationError("Food name cannot be empty.")
+        raise ValidationError("Название не может быть пустым.")
     if len(name) > 200:
-        raise ValidationError("Food name must be 200 characters or fewer.")
+        raise ValidationError("Название — не длиннее 200 символов.")
     return name
 
 
 def normalize_search_query(text: str) -> str:
     query = " ".join(text.split())
     if not query:
-        raise ValidationError("Search text cannot be empty.")
+        raise ValidationError("Введите название для поиска.")
     if len(query) > 200:
-        raise ValidationError("Search text must be 200 characters or fewer.")
+        raise ValidationError("Запрос — не длиннее 200 символов.")
     return query
 
 
@@ -488,12 +511,10 @@ def validate_macro_sum(
     values = (protein, fat, carbs)
     for value in values:
         if value is not None and (not math.isfinite(value) or not 0 <= value <= 100):
-            raise ValidationError(
-                "Macronutrients must be finite and between 0 and 100."
-            )
+            raise ValidationError("Белки, жиры и углеводы: от 0 до 100 г на 100 г.")
     if sum(value or 0.0 for value in values) > 100.000001:
         raise ValidationError(
-            "Protein, fat, and carbs cannot add up to more than 100g."
+            "Белки, жиры и углеводы вместе не могут быть больше 100 г на 100 г."
         )
 
 
@@ -509,16 +530,16 @@ def scale_per_100(
         or calories_per_100g < 0
         or calories_per_100g >= SQLITE_REAL_LIMIT
     ):
-        raise ValidationError("Calories cannot be negative or non-finite.")
+        raise ValidationError("Калории не могут быть отрицательными.")
     if not math.isfinite(grams) or grams <= 0 or grams >= SQLITE_REAL_LIMIT:
-        raise ValidationError("Grams must be finite and greater than zero.")
+        raise ValidationError("Вес еды должен быть больше нуля.")
     for label, value in (
-        ("Protein", protein_per_100g),
-        ("Fat", fat_per_100g),
-        ("Carbs", carbs_per_100g),
+        ("protein", protein_per_100g),
+        ("fat", fat_per_100g),
+        ("carbs", carbs_per_100g),
     ):
         if value is not None and (not math.isfinite(value) or not 0 <= value <= 100):
-            raise ValidationError(f"{label} must be finite and between 0 and 100.")
+            raise ValidationError(f"{_label(label)}: от 0 до 100 г на 100 г.")
     validate_macro_sum(protein_per_100g, fat_per_100g, carbs_per_100g)
     factor = grams / 100.0
     calories = calories_per_100g * factor
@@ -529,7 +550,9 @@ def scale_per_100(
         if value is not None and (
             not math.isfinite(value) or value >= SQLITE_REAL_LIMIT
         ):
-            raise ValidationError("The scaled nutrition value is too large to store.")
+            raise ValidationError(
+                "Слишком большое значение: проверьте калории, БЖУ и количество."
+            )
     return NutritionTotals(
         calories=calories,
         grams=grams,
@@ -551,9 +574,9 @@ def scale_per_serving(
     check_calories_per_serving(calories_per_serving)
     check_servings(servings)
     for label, value in (
-        ("Protein", protein_per_serving),
-        ("Fat", fat_per_serving),
-        ("Carbs", carbs_per_serving),
+        ("protein", protein_per_serving),
+        ("fat", fat_per_serving),
+        ("carbs", carbs_per_serving),
     ):
         if value is not None:
             check_macro_per_serving(value, label)
@@ -565,7 +588,9 @@ def scale_per_serving(
             return None
         result = value * servings
         if not math.isfinite(result) or result >= SQLITE_REAL_LIMIT:
-            raise ValidationError("The scaled nutrition value is too large to store.")
+            raise ValidationError(
+                "Слишком большое значение: проверьте калории, БЖУ и количество."
+            )
         return result
 
     calories = scaled(calories_per_serving)
@@ -590,7 +615,7 @@ def per_unit_from_totals(
     """
     if totals.servings is not None:
         if not math.isfinite(totals.servings) or totals.servings <= 0:
-            raise ValidationError("The stored entry has an invalid serving count.")
+            raise ValidationError("В этой записи неверное количество порций.")
         factor = 1.0 / totals.servings
 
         def scaled(value: Optional[float]) -> Optional[float]:
@@ -615,7 +640,7 @@ def per_100_from_totals(
     round-trips can push a boundary value like 100.0 slightly past it.
     """
     if totals.grams is None or not math.isfinite(totals.grams) or totals.grams <= 0:
-        raise ValidationError("The stored entry has an invalid serving weight.")
+        raise ValidationError("В этой записи неверный вес еды.")
     factor = 100.0 / totals.grams
 
     def scaled_macro(value: Optional[float]) -> Optional[float]:
@@ -684,7 +709,7 @@ def recipe_nutrition(
     dish follows its cooked weight while the dish's total energy stays put.
     """
     if not ingredients:
-        raise ValidationError("A recipe needs at least one ingredient.")
+        raise ValidationError("Добавьте хотя бы один ингредиент.")
     raw_grams = sum(item.grams for item in ingredients)
 
     def total(key: str) -> Optional[float]:
@@ -737,6 +762,12 @@ _QUICK_ADD_NUMBER = re.compile(r"(\d+(?:[.,]\d+)?)([a-zа-яё]*)")
 _QUICK_ADD_MACRO = re.compile(r"([pfcбжу])(\d+(?:[.,]\d+)?)")
 
 
+# A bare calorie number up to this is taken for a fat percentage or a count:
+# «творог 5 200 г», «сметана 10 50». Hardly any food has so few calories per
+# 100 g, while 0 is what people write for water and zero-calorie drinks.
+QUICK_ADD_DOUBTFUL_KCAL = 10.0
+
+
 def _quick_add_float(raw: str) -> float:
     return float(raw.replace(",", "."))
 
@@ -751,7 +782,8 @@ def parse_quick_add(text: str) -> Optional[QuickAdd]:
     (or ``б``/``ж``/``у``) give protein, fat, and carbs per 100g.
 
     Returns None when the text does not look like a quick-add entry, and
-    raises ValidationError when it does but the values are invalid.
+    raises ValidationError when it does but the values are invalid. A calorie
+    number without its unit that is implausibly low raises AmbiguousQuickAdd.
     """
     tokens = text.split()
     values: list[tuple[float, Optional[str]]] = []
@@ -798,7 +830,7 @@ def parse_quick_add(text: str) -> Optional[QuickAdd]:
     kinds = [kind for _, kind in values]
     if kinds.count("kcal") > 1 or kinds.count("g") > 1:
         raise ValidationError(
-            "Specify calories once and grams once, for example: bread 250 kcal 150 g."
+            "Укажите калории и граммы по одному разу, например: хлеб 250 ккал 150 г."
         )
     calories: Optional[float] = None
     grams: Optional[float] = None
@@ -810,6 +842,7 @@ def parse_quick_add(text: str) -> Optional[QuickAdd]:
             grams = value
         else:
             unassigned.append(value)
+    guessed_calories = calories is None
     if calories is None and unassigned:
         calories = unassigned.pop(0)
     if grams is None and unassigned:
@@ -823,10 +856,17 @@ def parse_quick_add(text: str) -> Optional[QuickAdd]:
     protein = macros.get("protein")
     fat = macros.get("fat")
     carbs = macros.get("carbs")
-    for label, value in (("Protein", protein), ("Fat", fat), ("Carbs", carbs)):
+    for label, value in (("protein", protein), ("fat", fat), ("carbs", carbs)):
         if value is not None:
             check_macro(value, label)
     validate_macro_sum(protein, fat, carbs)
+    if guessed_calories and 0 < calories <= QUICK_ADD_DOUBTFUL_KCAL:
+        shown = f"{calories:g}".replace(".", ",")
+        raise AmbiguousQuickAdd(
+            f"Непонятно, что значит {shown}: калории, жирность или количество. "
+            "Напишите калории на 100 г с единицей, например: творог 121 ккал 200 г. "
+            f"Если на 100 г и правда {shown} ккал, так и напишите: «{shown} ккал»."
+        )
     return QuickAdd(name, calories, grams, protein, fat, carbs)
 
 
@@ -841,7 +881,9 @@ def parse_entry_time(
     try:
         zone = ZoneInfo(timezone_name)
     except ZoneInfoNotFoundError as exc:
-        raise ValidationError("The saved timezone is no longer available.") from exc
+        raise ValidationError(
+            "Сохранённый часовой пояс больше недоступен. Укажите его заново."
+        ) from exc
     raw = " ".join(text.split())
     parsed: Optional[datetime] = None
     for pattern in ("%Y-%m-%d %H:%M", "%d.%m.%Y %H:%M"):
@@ -855,7 +897,7 @@ def parse_entry_time(
             clock = datetime.strptime(raw, "%H:%M")
         except ValueError as exc:
             raise ValidationError(
-                "Enter the time as HH:MM, or YYYY-MM-DD HH:MM."
+                "Введите время в формате ЧЧ:ММ или ДД.ММ.ГГГГ ЧЧ:ММ."
             ) from exc
         if day is None:
             day = datetime.fromtimestamp(now_utc, UTC).astimezone(zone).date()
@@ -867,9 +909,11 @@ def parse_entry_time(
         # and both are far outside the accepted range.
         epoch = 0 if parsed.year == 1 else now_utc + ENTRY_TIME_GRACE_SECONDS + 1
     if epoch > now_utc + ENTRY_TIME_GRACE_SECONDS:
-        raise ValidationError("The entry time cannot be in the future.")
+        raise ValidationError("Дата и время не могут быть в будущем.")
     if epoch < now_utc - MAX_ENTRY_AGE_SECONDS:
-        raise ValidationError("The entry time cannot be more than a year in the past.")
+        raise ValidationError(
+            "Можно добавить или перенести запись не более чем на год назад."
+        )
     return epoch
 
 
@@ -887,9 +931,7 @@ def _timezone_index() -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
 def canonical_timezone(value: str) -> str:
     candidate = value.strip().replace(" ", "_")
     if not candidate or len(candidate) > 128:
-        raise ValidationError(
-            "Choose a timezone below, or type a timezone name such as Europe/Paris."
-        )
+        raise ValidationError("Укажите часовой пояс, например Europe/Moscow.")
 
     full, suffixes = _timezone_index()
     canonical = full.get(candidate.casefold())
@@ -899,19 +941,19 @@ def canonical_timezone(value: str) -> str:
             canonical = matches[0]
         elif len(matches) > 1:
             raise ValidationError(
-                "More than one timezone uses that city name. Type the region and city, such as Europe/London."
+                "Этому городу подходит несколько часовых поясов. Укажите регион и город, "
+                "например Europe/London."
             )
     if canonical is None:
         raise ValidationError(
-            "Timezone not recognized. Choose a button below, or type a timezone name such as Europe/Paris. "
-            "Only cities used in timezone names are recognized; try a nearby major city in the same timezone."
+            "Не удалось определить часовой пояс. Укажите регион и город латиницей, "
+            "например Europe/Moscow. Если вашего города нет в списке поясов, "
+            "возьмите крупный город с тем же временем."
         )
     try:
         return ZoneInfo(canonical).key
     except ZoneInfoNotFoundError as exc:
-        raise ValidationError(
-            "Timezone data is unavailable for that location."
-        ) from exc
+        raise ValidationError("Для этого места нет данных о часовом поясе.") from exc
 
 
 def period_bounds(
@@ -920,7 +962,9 @@ def period_bounds(
     try:
         zone = ZoneInfo(timezone_name)
     except ZoneInfoNotFoundError as exc:
-        raise ValidationError("The saved timezone is no longer available.") from exc
+        raise ValidationError(
+            "Сохранённый часовой пояс больше недоступен. Укажите его заново."
+        ) from exc
 
     current = now_utc or datetime.now(UTC)
     if current.tzinfo is None:
@@ -947,9 +991,11 @@ def month_bounds(year: int, month: int, timezone_name: str) -> PeriodBounds:
     try:
         zone = ZoneInfo(timezone_name)
     except ZoneInfoNotFoundError as exc:
-        raise ValidationError("The saved timezone is no longer available.") from exc
+        raise ValidationError(
+            "Сохранённый часовой пояс больше недоступен. Укажите его заново."
+        ) from exc
     if not 2000 <= year <= 2100 or not 1 <= month <= 12:
-        raise ValidationError("Unsupported statistics month.")
+        raise ValidationError("Статистика за этот месяц недоступна.")
     start_date = date(year, month, 1)
     end_date = date(year + 1, 1, 1) if month == 12 else date(year, month + 1, 1)
     return _bounds_from_dates(zone, start_date, end_date)
@@ -983,7 +1029,9 @@ def day_bounds(day: date, timezone_name: str) -> PeriodBounds:
     try:
         zone = ZoneInfo(timezone_name)
     except ZoneInfoNotFoundError as exc:
-        raise ValidationError("The saved timezone is no longer available.") from exc
+        raise ValidationError(
+            "Сохранённый часовой пояс больше недоступен. Укажите его заново."
+        ) from exc
     return _bounds_from_dates(zone, day, day + timedelta(days=1))
 
 
@@ -1089,5 +1137,7 @@ def week_bounds(week_start: date, timezone_name: str) -> PeriodBounds:
     try:
         zone = ZoneInfo(timezone_name)
     except ZoneInfoNotFoundError as exc:
-        raise ValidationError("The saved timezone is no longer available.") from exc
+        raise ValidationError(
+            "Сохранённый часовой пояс больше недоступен. Укажите его заново."
+        ) from exc
     return _bounds_from_dates(zone, week_start, week_start + timedelta(days=7))

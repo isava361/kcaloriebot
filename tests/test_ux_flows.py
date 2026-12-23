@@ -64,19 +64,26 @@ class UXFlowTests(unittest.IsolatedAsyncioTestCase):
     async def test_menu_groups_and_timezone_choices_are_reachable(self):
         labels = [button.text for row in MAIN_KEYBOARD.keyboard for button in row]
         self.assertEqual(
-            ["Add food", "Diary", "Recent foods", "Favorites", "Progress", "Settings"],
+            [
+                "Добавить еду",
+                "Дневник",
+                "Недавнее",
+                "Избранное",
+                "Статистика",
+                "Настройки",
+            ],
             labels,
         )
         for label, keyboard in [
-            ("Progress", STATS_KEYBOARD),
-            ("Settings", SETTINGS_KEYBOARD),
-            ("Main menu", MAIN_KEYBOARD),
+            ("Статистика", STATS_KEYBOARD),
+            ("Настройки", SETTINGS_KEYBOARD),
+            ("Главное меню", MAIN_KEYBOARD),
         ]:
             self.assertIs((await self.say(label)).replies[-1][1], keyboard)
         update = make_update("/start", user_id=2)
         await start(update, self.context)
         text, keyboard = update.effective_message.replies[-1]
-        self.assertIn("so meals appear on the right day", text)
+        self.assertIn("в правильный день", text)
         self.assertIs(TIMEZONE_REQUIRED_MARKUP, keyboard)
         update = make_update("Europe/London", user_id=2)
         await handle_text(update, self.context)
@@ -89,8 +96,8 @@ class UXFlowTests(unittest.IsolatedAsyncioTestCase):
         )
         query = await self.tap(f"entry:field:{entry.entry_id}:calories")
         prompt = query.message.replies[-1][0]
-        self.assertIn("370 kcal per 100 g", prompt)
-        self.assertIn("222 kcal logged", prompt)
+        self.assertIn("370 ккал на 100 г", prompt)
+        self.assertIn("записано 222 ккал", prompt)
         self.context.application.bot_data["database"] = Database(self.database.path)
         update = make_update("/start")
         await start(update, self.context)
@@ -110,7 +117,7 @@ class UXFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(UNIT_SERVING, favorite.unit)
         await self.tap(f"fav:field:{favorite.favorite_id}:protein|5|")
         session = self.database.get_session(1, 10)
-        self.assertIn("12 g per serving", session_prompt(session, True)[0])
+        self.assertIn("12 г на порцию", session_prompt(session, True)[0])
         message = await self.say("10")
         self.assertIn("fav:list:5", keyboard_callbacks(message.replies[-1][1]))
         self.assertEqual(
@@ -138,7 +145,7 @@ class UXFlowTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertIsNone(self.database.get_session(1, 10))
         await self.tap(f"entry:grams:{entry.entry_id}|5|{day}")
-        message = await self.say("Cancel")
+        message = await self.say("Отмена")
         self.assertIn(f"entry:list:{day}:5", keyboard_callbacks(message.replies[-1][1]))
         self.assertEqual(80, self.database.get_entry(1, entry.entry_id).nutrition.grams)
 
@@ -150,7 +157,7 @@ class UXFlowTests(unittest.IsolatedAsyncioTestCase):
             query = await self.tap(f"entry:delete:{entry.entry_id}|5|{day}")
             self.assertIn("Rice", query.edits[-1][0])
             query = await self.tap(
-                button_data(query.edits[-1][1], "Keep" if keep else "Delete")
+                button_data(query.edits[-1][1], "Оставить" if keep else "Удалить")
             )
             self.assertIn(f"entry:list:{day}:5", keyboard_callbacks(query.edits[-1][1]))
             self.assertEqual(
@@ -160,7 +167,7 @@ class UXFlowTests(unittest.IsolatedAsyncioTestCase):
         for keep in (True, False):
             query = await self.tap(f"fav:delete:{favorite.favorite_id}|5|")
             query = await self.tap(
-                button_data(query.edits[-1][1], "Keep" if keep else "Delete")
+                button_data(query.edits[-1][1], "Оставить" if keep else "Удалить")
             )
             self.assertIn("fav:list:5", keyboard_callbacks(query.edits[-1][1]))
 
@@ -169,28 +176,28 @@ class UXFlowTests(unittest.IsolatedAsyncioTestCase):
         query = await self.tap(
             f"entry:undo:{entry.entry_id}:{self.database.now_epoch() - 901}"
         )
-        self.assertIn("Undo is no longer available", query.edits[-1][0])
+        self.assertIn("Отменить уже нельзя", query.edits[-1][0])
         self.assertIsNotNone(self.database.get_entry(1, entry.entry_id))
-        query = await self.tap(button_data(query.edits[-1][1], "Open entry"))
+        query = await self.tap(button_data(query.edits[-1][1], "Открыть запись"))
         self.assertIn("Rice", query.edits[-1][0])
-        self.assertIsNotNone(button_data(query.edits[-1][1], "Delete"))
+        self.assertIsNotNone(button_data(query.edits[-1][1], "Удалить"))
 
     async def test_empty_favorites_and_failed_search_offer_working_actions(self):
-        message = await self.say("Favorites")
-        self.assertIn("Save as favorite", message.replies[-1][0])
-        await self.tap(button_data(message.replies[-1][1], "Search favorites"))
+        message = await self.say("Избранное")
+        self.assertIn("В избранное", message.replies[-1][0])
+        await self.tap(button_data(message.replies[-1][1], "Поиск в избранном"))
         message = await self.say("missing")
         markup = next(
             markup
             for _, markup in message.replies
             if hasattr(markup, "inline_keyboard")
         )
-        await self.tap(button_data(markup, "Search again"))
+        await self.tap(button_data(markup, "Искать ещё"))
         self.assertEqual(
             SessionState.WAIT_FAVORITE_SEARCH, self.database.get_session(1, 10).state
         )
-        await self.say("Cancel")
-        await self.tap(button_data(markup, "Add food"))
+        await self.say("Отмена")
+        await self.tap(button_data(markup, "Добавить еду"))
         self.assertEqual(
             SessionState.WAIT_FOOD_NAME, self.database.get_session(1, 10).state
         )
@@ -209,13 +216,11 @@ class UXFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(old.measured_at_utc, stored.measured_at_utc)
         self.assertEqual(82.5, stored.weight_kg)
         self.assertEqual(latest, self.database.latest_weight(1))
-        query = await self.tap(
-            button_data(message.replies[-1][1], "Remove measurement")
-        )
-        self.assertIn("removed", query.edits[-1][0])
+        query = await self.tap(button_data(message.replies[-1][1], "Удалить измерение"))
+        self.assertIn("удалено", query.edits[-1][0])
         self.assertIsNone(self.database.get_weight(1, old.weight_id))
         query = await self.tap(f"weight:undo:{old.weight_id}")
-        self.assertIn("no longer available", query.edits[-1][0])
+        self.assertIn("больше нет", query.edits[-1][0])
 
     async def test_weight_receipts_offer_undo_and_other_users_cannot_change_measurements(
         self,
@@ -224,16 +229,16 @@ class UXFlowTests(unittest.IsolatedAsyncioTestCase):
         await weight_command(update, self.context)
         markup = update.effective_message.replies[-1][1]
         record = self.database.latest_weight(1)
-        for label in ("Edit measurement", "Undo"):
+        for label in ("Исправить", "Отменить"):
             await self.tap(button_data(markup, label), user_id=2)
             self.assertEqual(record, self.database.get_weight(1, record.weight_id))
             self.assertIsNone(self.database.get_session(2, 10))
-        await self.tap(button_data(markup, "Undo"))
+        await self.tap(button_data(markup, "Отменить"))
         self.assertIsNone(self.database.latest_weight(1))
-        await self.say("Weight")
+        await self.say("Вес")
         message = await self.say("81")
-        await self.tap(button_data(message.replies[-1][1], "Edit measurement"))
-        await self.say("Cancel")
+        await self.tap(button_data(message.replies[-1][1], "Исправить"))
+        await self.say("Отмена")
         self.assertEqual(81, self.database.latest_weight(1).weight_kg)
 
     async def test_compact_receipt_and_partial_macros_keep_missing_values_distinct(
@@ -241,16 +246,16 @@ class UXFlowTests(unittest.IsolatedAsyncioTestCase):
     ):
         message = await self.say("oatmeal 370 60")
         text, _ = message.replies[-1]
-        self.assertIn("60 g", text)
-        self.assertIn("222 kcal", text)
-        self.assertEqual(1, text.count("Macros not recorded"))
+        self.assertIn("60 г", text)
+        self.assertIn("222 ккал", text)
+        self.assertEqual(1, text.count("БЖУ не указаны"))
         message = await self.say("oatmeal 370 60 p0")
         text, _ = message.replies[-1]
-        self.assertIn("Protein: 0 g", text)
-        self.assertIn("Fat: not recorded", text)
+        self.assertIn("Б 0", text)
+        self.assertIn("Ж —", text)
         favorite = self.database.add_favorite(1, "Rice", 250, None, None, None)
         self.assertIn(
-            "Current protein: not recorded", nutrient_edit_prompt(favorite, "protein")
+            "Белки сейчас: не указаны", nutrient_edit_prompt(favorite, "protein")
         )
 
     def test_context_callbacks_validate_and_fit_telegram_limit(self):

@@ -1,20 +1,24 @@
-"""Product search in Open Food Facts for the Mini App.
+"""Product search and barcode lookup in Open Food Facts for the Mini App.
 
-Open Food Facts allows 10 search requests per minute per IP, and every user's
-search leaves from this server's address. Results are cached and upstream calls
-are rate limited here, well below that, so one busy user cannot get the server
-banned for everyone.
+Open Food Facts allows 10 search and 15 product requests per minute per IP, and
+every user's request leaves from this server's address. Results are cached and
+upstream calls are rate limited here, well below that, so one busy user cannot
+get the server banned for everyone.
 """
 
 from __future__ import annotations
 
 import asyncio
 import math
+import re
 import time
 from collections import OrderedDict, deque
 from typing import Awaitable, Callable
 
 SEARCH_URL = "https://search.openfoodfacts.org/search"
+# Version 2 of the API still returns the "nutriments" that search returns;
+# later ones restructure nutrition and change often.
+PRODUCT_URL = "https://world.openfoodfacts.org/api/v2/product/{}.json"
 USER_AGENT = "kcaloriebot/1.0 (+https://github.com/isava361/kcaloriebot)"
 PAGE_SIZE = 30
 MAX_PAGE = 10
@@ -24,6 +28,8 @@ MAX_KCAL_PER_100G = 950.0
 KJ_PER_KCAL = 4.184
 
 Fetch = Callable[[str, int], Awaitable[dict]]
+# Returns the product as a search hit, or None when the code is unknown.
+FetchProduct = Callable[[str], Awaitable["dict | None"]]
 
 
 class SearchBusy(Exception):
@@ -101,6 +107,24 @@ def product(hit: dict) -> dict | None:
     }
 
 
+def normalize_barcode(text: str) -> str | None:
+    """The code as Open Food Facts stores it, or None when it is not one.
+
+    A scanner may report a UPC-A code as 12 digits or as EAN-13 with a leading
+    zero, so zeros are first removed and then padded the way Open Food Facts
+    does. The check digit is not verified: products are sold, and stored there,
+    with wrong ones, and an unknown code is reported as such anyway.
+    """
+    if not re.fullmatch(r"[0-9]{8,14}", text):
+        return None
+    digits = text.lstrip("0")
+    if not digits:
+        return None
+    if len(digits) <= 8:
+        return digits.zfill(8)
+    return digits.zfill(13)
+
+
 def products(payload: dict) -> list[dict]:
     hits = payload.get("hits") if isinstance(payload, dict) else None
     if not isinstance(hits, list):
@@ -145,13 +169,20 @@ class FoodSearch:
         cache_size: int = 500,
         server_per_minute: int = 8,
         user_per_minute: int = 4,
+        fetch_product: FetchProduct | None = None,
+        server_products_per_minute: int = 12,
+        user_products_per_minute: int = 8,
     ):
         self.fetch, self.clock = fetch, clock
+        self.fetch_product = fetch_product
         self.cache_seconds, self.cache_size = cache_seconds, cache_size
         self.cache: OrderedDict[tuple[str, int], tuple[float, dict]] = OrderedDict()
         self.server_limit = RateLimit(server_per_minute, 60.0, clock)
         self.user_per_minute = user_per_minute
         self.user_limits: dict[int, RateLimit] = {}
+        self.server_product_limit = RateLimit(server_products_per_minute, 60.0, clock)
+        self.user_products_per_minute = user_products_per_minute
+        self.user_product_limits: dict[int, RateLimit] = {}
 
     def _cached(self, key: tuple[str, int]) -> dict | None:
         found = self.cache.get(key)
@@ -163,24 +194,30 @@ class FoodSearch:
         self.cache.move_to_end(key)
         return found[1]
 
-    def _user_limit(self, user_id: int) -> RateLimit:
-        if len(self.user_limits) > 1000:
+    def _store(self, key: tuple[str, int], seconds: float, result: dict) -> None:
+        self.cache[key] = (self.clock() + seconds, result)
+        while len(self.cache) > self.cache_size:
+            self.cache.popitem(last=False)
+
+    def _user_limit(
+        self, limits: dict[int, RateLimit], user_id: int, per_minute: int
+    ) -> RateLimit:
+        if len(limits) > 1000:
             # available() drops expired calls, so idle users end up empty.
-            self.user_limits = {
-                key: limit
-                for key, limit in self.user_limits.items()
-                if not limit.available() or limit.calls
-            }
-        return self.user_limits.setdefault(
-            user_id, RateLimit(self.user_per_minute, 60.0, self.clock)
-        )
+            for key in [
+                key
+                for key, limit in limits.items()
+                if limit.available() and not limit.calls
+            ]:
+                del limits[key]
+        return limits.setdefault(user_id, RateLimit(per_minute, 60.0, self.clock))
 
     async def search(self, user_id: int, query: str, page: int = 1) -> dict:
         key = (query.casefold(), page)
         cached = self._cached(key)
         if cached is not None:
             return cached
-        user_limit = self._user_limit(user_id)
+        user_limit = self._user_limit(self.user_limits, user_id, self.user_per_minute)
         if not user_limit.available() or not self.server_limit.available():
             raise SearchBusy
         user_limit.take()
@@ -199,10 +236,40 @@ class FoodSearch:
             "page": page,
             "has_next": page < min(MAX_PAGE, int(page_count or 0)),
         }
-        self.cache[key] = (self.clock() + self.cache_seconds, result)
-        while len(self.cache) > self.cache_size:
-            self.cache.popitem(last=False)
+        self._store(key, self.cache_seconds, result)
         return result
+
+    async def lookup(self, user_id: int, code: str) -> dict | None:
+        """The product with this normalized barcode, or None when it is unknown
+        or has no usable nutrition."""
+        # Search pages start at 1, so page 0 cannot collide with a search.
+        key = (code, 0)
+        cached = self._cached(key)
+        if cached is not None:
+            return cached["item"]
+        if self.fetch_product is None:
+            raise SearchUnavailable("No product lookup")
+        user_limit = self._user_limit(
+            self.user_product_limits, user_id, self.user_products_per_minute
+        )
+        if not user_limit.available() or not self.server_product_limit.available():
+            raise SearchBusy
+        user_limit.take()
+        self.server_product_limit.take()
+        try:
+            hit = await self.fetch_product(code)
+        except SearchUnavailable:
+            raise
+        except (asyncio.TimeoutError, OSError, ValueError) as exc:
+            raise SearchUnavailable(type(exc).__name__) from exc
+        if isinstance(hit, dict) and isinstance(hit.get("brands"), str):
+            # Search lists the brands; here they are one comma-separated text.
+            hit = {**hit, "brands": hit["brands"].split(",")}
+        item = None if hit is None else product(hit)
+        # Someone may add a missing product soon, so remember that for less.
+        seconds = self.cache_seconds if item else min(self.cache_seconds, 3600.0)
+        self._store(key, seconds, {"item": item})
+        return item
 
 
 class OpenFoodFacts:
@@ -211,7 +278,8 @@ class OpenFoodFacts:
     def __init__(self):
         self.session = None
 
-    async def __call__(self, query: str, page: int) -> dict:
+    async def _get(self, url: str, params: dict, missing: bool = False) -> dict | None:
+        """The JSON answer; with ``missing``, None for HTTP 404."""
         from aiohttp import ClientError, ClientSession, ClientTimeout
 
         if self.session is None:
@@ -219,20 +287,43 @@ class OpenFoodFacts:
                 headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
                 timeout=ClientTimeout(total=8),
             )
-        params = {
-            "q": query,
-            "langs": "ru,en",
-            "page": str(page),
-            "page_size": str(PAGE_SIZE),
-            "fields": FIELDS,
-        }
         try:
-            async with self.session.get(SEARCH_URL, params=params) as response:
+            async with self.session.get(url, params=params) as response:
+                if missing and response.status == 404:
+                    return None
                 if response.status != 200:
                     raise SearchUnavailable(f"HTTP {response.status}")
                 return await response.json(content_type=None)
         except ClientError as exc:
             raise SearchUnavailable(type(exc).__name__) from exc
+
+    async def __call__(self, query: str, page: int) -> dict:
+        return await self._get(
+            SEARCH_URL,
+            {
+                "q": query,
+                "langs": "ru,en",
+                "page": str(page),
+                "page_size": str(PAGE_SIZE),
+                "fields": FIELDS,
+            },
+        )
+
+    async def product(self, code: str) -> dict | None:
+        """``code`` must be digits only (see normalize_barcode)."""
+        payload = await self._get(
+            PRODUCT_URL.format(code), {"fields": FIELDS}, missing=True
+        )
+        if payload is None:
+            return None
+        if not isinstance(payload, dict):
+            raise SearchUnavailable("Unexpected product response")
+        if payload.get("status") == 0:
+            return None
+        hit = payload.get("product")
+        if not isinstance(hit, dict):
+            raise SearchUnavailable("Unexpected product response")
+        return {"code": code, **hit}
 
     async def close(self) -> None:
         if self.session is not None:

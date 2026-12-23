@@ -70,6 +70,24 @@ class SettingsTests(unittest.TestCase):
             "https://example.com/",
         )
 
+    def test_ai_users_default_to_the_administrator(self) -> None:
+        def load(**environ: str):
+            return load_settings({"BOT_TOKEN": "test", **environ})
+
+        self.assertIsNone(load().admin_user_id)
+        self.assertEqual(frozenset(), load().ai_user_ids)
+        self.assertEqual(frozenset({7}), load(ADMIN_USER_ID=" 7 ").ai_user_ids)
+        settings = load(ADMIN_USER_ID="7", AI_USER_IDS="8, 9")
+        self.assertEqual(7, settings.admin_user_id)
+        self.assertEqual(frozenset({8, 9}), settings.ai_user_ids)
+        for environ in (
+            {"ADMIN_USER_ID": "7,8"},
+            {"ADMIN_USER_ID": "me"},
+            {"AI_USER_IDS": "8,-9"},
+        ):
+            with self.subTest(environ=environ), self.assertRaises(ConfigError):
+                load(**environ)
+
 
 if __name__ == "__main__":
     unittest.main()

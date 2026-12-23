@@ -9,13 +9,15 @@ from __future__ import annotations
 import base64
 import logging
 import math
-from dataclasses import dataclass
-from datetime import date, datetime, timezone
+import time
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Optional, Sequence
 
 import anthropic
 
 from .domain import (
+    MAX_ENTRY_AGE_SECONDS,
     MAX_SERVING_GRAMS,
     MAX_WEIGHT_KG,
     MIN_WEIGHT_KG,
@@ -43,7 +45,8 @@ SUPPORTED_MEDIA_TYPES = frozenset(
     {"image/jpeg", "image/png", "image/gif", "image/webp"}
 )
 
-# Searches allowed per request, and pause_turn resumptions of a long search turn.
+# Searches allowed per analysis, over all its requests, and how many requests
+# may follow the first one when the API pauses a long search turn (pause_turn).
 MAX_WEB_SEARCHES = 3
 MAX_CONTINUATIONS = 3
 RECORD_TOOL_NAME = "record_foods"
@@ -100,6 +103,17 @@ MAX_OWNER_FAVORITES = 30
 MAX_OWNER_RECENT = 20
 MAX_OWNER_FOODS_CHARS = 4000
 MAX_OWNER_FOOD_NAME_CHARS = 80
+
+EATEN_AT_FORMAT = "%Y-%m-%dT%H:%M"
+_WEEKDAYS = (
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+)
 
 # Bounds on free text the model writes, which ends up in a Telegram message.
 MAX_FOODS = 30
@@ -190,6 +204,24 @@ whose label is not visible. Never search for ordinary home food. Your \
 knowledge of products may be out of date, so prefer a search over a guess for \
 those.
 
+When he ate. Fill eaten_at only when his words (the message, a caption or a \
+reply) say when it was: a meal ("на завтрак", "в обед"), a day ("вчера", "в \
+субботу"), a part of the day ("вчера вечером") or a clock time ("в 14:30"). \
+Otherwise leave it empty and the bot uses the time of his message; never infer \
+a time from the photo or from the kind of food. Give his local time as \
+"YYYY-MM-DDTHH:MM", counted from the local time stated at the end of the \
+request, and never later than it. A meal or part of the day without a clock \
+time gets a typical hour: breakfast or morning 09:00, lunch or midday 13:00, \
+afternoon snack 16:00, dinner or evening 19:00, night 23:00. A day named alone \
+keeps the current time of day. Without a day it is today: "на завтрак" sent in \
+the evening is this morning at 09:00. A meal named without a day whose typical \
+hour is within two hours of now is the one he is having: leave eaten_at empty. \
+When he names no day and today's time \
+is still ahead, he means the last one that passed, yesterday's ("ужинал" sent \
+in the morning, "в 23:30" sent just after midnight), unless he is planning a \
+later meal: then leave it empty. All items share one eaten_at; if he names \
+meals at different times, use the latest of them and say so in comment.
+
 comment: one or two short Russian sentences on what you recorded and where \
 the main numbers come from ("по этикетке", "по данным производителя", \
 "оценка по фото", "типичная порция"). Do not repeat the question there.
@@ -244,9 +276,13 @@ RECORD_SCHEMA: dict[str, Any] = {
             "type": "string",
             "description": "One short question to the owner in Russian, or empty.",
         },
+        "eaten_at": {
+            "type": "string",
+            "description": "Local YYYY-MM-DDTHH:MM if his words say when, or empty.",
+        },
         "comment": {"type": "string"},
     },
-    "required": ["foods", "weight_kg", "question", "comment"],
+    "required": ["foods", "weight_kg", "question", "eaten_at", "comment"],
     "additionalProperties": False,
 }
 
@@ -260,8 +296,8 @@ RECORD_TOOL: dict[str, Any] = {
 
 # The basic web search works on every model. The newer version filters the
 # results with code before they reach the model, which costs fewer input
-# tokens, but only these model families accept it; an unknown model gets the
-# basic one.
+# tokens, but only Claude 4.6 and later (and Mythos Preview) accept it; Haiku
+# got there with 5.5. An unknown model gets the basic one.
 WEB_SEARCH_BASIC = "web_search_20250305"
 WEB_SEARCH_FILTERING = "web_search_20260209"
 FILTERING_SEARCH_MODEL_PREFIXES = (
@@ -273,6 +309,7 @@ FILTERING_SEARCH_MODEL_PREFIXES = (
     "claude-opus-4-6",
     "claude-sonnet-5",
     "claude-sonnet-4-6",
+    "claude-haiku-5",
 )
 
 
@@ -282,12 +319,14 @@ def web_search_type(model: str) -> str:
     return WEB_SEARCH_BASIC
 
 
-def tools_for(model: str) -> list[dict[str, Any]]:
+def tools_for(model: str, max_searches: int = MAX_WEB_SEARCHES) -> list[dict[str, Any]]:
+    if max_searches < 1:
+        return [RECORD_TOOL]
     return [
         {
             "type": web_search_type(model),
             "name": "web_search",
-            "max_uses": MAX_WEB_SEARCHES,
+            "max_uses": max_searches,
         },
         RECORD_TOOL,
     ]
@@ -360,6 +399,8 @@ class PhotoAnalysis:
     weight_kg: Optional[float]
     comment: str
     question: str = ""
+    # When he ate it, as local "YYYY-MM-DDTHH:MM", if his words say so.
+    eaten_at: Optional[str] = None
 
     @property
     def missing_weight(self) -> tuple[str, ...]:
@@ -662,7 +703,31 @@ def _text(value: Any, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def parse_analysis(data: Any, owner_foods: Sequence[OwnerFood] = ()) -> PhotoAnalysis:
+def parse_eaten_at(value: Any, local_now: Optional[datetime]) -> Optional[str]:
+    """The model's meal time as local "YYYY-MM-DDTHH:MM"; None if unusable.
+
+    Without ``local_now`` nothing can be checked, so no time is accepted.
+    """
+    if local_now is None or not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.strptime(value.strip(), EATEN_AT_FORMAT)
+        moment = parsed.replace(tzinfo=local_now.tzinfo).astimezone(timezone.utc)
+        # A time skipped by a clock change comes back as the real one after it.
+        eaten_at = moment.astimezone(local_now.tzinfo)
+    except (ValueError, OverflowError):
+        return None
+    age = local_now.astimezone(timezone.utc) - moment
+    if not timedelta() <= age <= timedelta(seconds=MAX_ENTRY_AGE_SECONDS):
+        return None
+    return eaten_at.strftime(EATEN_AT_FORMAT)
+
+
+def parse_analysis(
+    data: Any,
+    owner_foods: Sequence[OwnerFood] = (),
+    local_now: Optional[datetime] = None,
+) -> PhotoAnalysis:
     if not isinstance(data, dict):
         raise PhotoUnavailable("Unexpected analysis format")
     raw_foods = data.get("foods")
@@ -682,6 +747,7 @@ def parse_analysis(data: Any, owner_foods: Sequence[OwnerFood] = ()) -> PhotoAna
         weight,
         _text(data.get("comment"), MAX_COMMENT_CHARS),
         _text(data.get("question"), MAX_QUESTION_CHARS),
+        parse_eaten_at(data.get("eaten_at"), local_now),
     )
 
 
@@ -720,6 +786,12 @@ def correction_text(previous: PhotoAnalysis, corrections: Sequence[str]) -> str:
         lines.append("- no foods")
     if previous.weight_kg is not None:
         lines.append(f"- scale reading: {previous.weight_kg:g} kg")
+    if previous.eaten_at is not None:
+        # Resolved when it was said; «вчера» must not move on a later reply.
+        lines.append(
+            f"- eaten_at: {previous.eaten_at} (repeat it unless his latest reply "
+            "changes the time; if he takes it back, give his local time now)"
+        )
     if previous.question:
         lines.append(f"You asked the owner: {previous.question}")
     lines.append("The owner replied (corrections, or answers to your question):")
@@ -744,6 +816,102 @@ def _image_block(image: PhotoImage) -> dict[str, Any]:
     }
 
 
+@dataclass
+class _Run:
+    """What one analysis cost, summed over its requests."""
+
+    model: str
+    started: float = field(default_factory=time.monotonic)
+    requests: int = 0
+    responses: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    searches: int = 0
+    # Searches run from code by dynamic filtering. The API counts direct
+    # searches of the earlier requests of a turn against max_uses itself, but
+    # not these.
+    code_searches: int = 0
+
+    def add(self, response: Any) -> None:
+        self.responses += 1
+        usage = response.usage
+        self.input_tokens += usage.input_tokens
+        self.output_tokens += usage.output_tokens
+        self.cache_read_tokens += usage.cache_read_input_tokens or 0
+        self.cache_write_tokens += usage.cache_creation_input_tokens or 0
+        searches = (
+            usage.server_tool_use.web_search_requests if usage.server_tool_use else 0
+        )
+        self.searches += searches
+        results = [
+            block
+            for block in response.content
+            if block.type == "web_search_tool_result"
+        ]
+        direct = sum(
+            block.caller is None or block.caller.type == "direct" for block in results
+        )
+        # A failed search uses up max_uses but may be missing from the usage,
+        # so take whichever count is higher.
+        self.code_searches += max(searches - direct, len(results) - direct)
+
+    @property
+    def max_uses(self) -> int:
+        """max_uses that keeps the whole analysis within MAX_WEB_SEARCHES."""
+        return max(0, MAX_WEB_SEARCHES - self.code_searches)
+
+    def log(self, recorded: bool) -> None:
+        """One line per analysis; never what the owner sent or ate."""
+        if not self.responses:
+            return
+        logger.info(
+            "Food analysis model=%s recorded=%s requests=%d input_tokens=%d "
+            "output_tokens=%d cache_read_tokens=%d cache_write_tokens=%d "
+            "searches=%d duration=%.1fs",
+            self.model,
+            recorded,
+            self.requests,
+            self.input_tokens,
+            self.output_tokens,
+            self.cache_read_tokens,
+            self.cache_write_tokens,
+            self.searches,
+            time.monotonic() - self.started,
+        )
+
+
+def _local_time_text(local_now: Optional[datetime]) -> str:
+    if local_now is None:
+        today = datetime.now(timezone.utc).date().isoformat()
+        return (
+            f"The current date is {today}. His local time is not known, so leave "
+            "eaten_at empty."
+        )
+    return (
+        f"His local time now: {local_now.strftime(EATEN_AT_FORMAT)}, "
+        f"{_WEEKDAYS[local_now.weekday()]}."
+    )
+
+
+def _without_search(content: list[dict[str, Any]], paused: Iterable[Any]) -> list[Any]:
+    """The original request again, for an analysis that used up its searches.
+
+    ``paused`` holds the blocks of the abandoned turn; only what the model
+    wrote down in plain text can be carried over.
+    """
+    notes = "\n".join(
+        block.text.strip()
+        for block in paused
+        if block.type == "text" and block.text.strip()
+    )
+    text = "Web search is no longer available. Record the foods with what you know."
+    if notes:
+        text += f"\nYour notes from the searches so far:\n{notes}"
+    return [*content, {"type": "text", "text": text}]
+
+
 class PhotoAnalyzer:
     def __init__(
         self, client: anthropic.AsyncAnthropic, model: str, effort: str
@@ -761,14 +929,20 @@ class PhotoAnalyzer:
         owner_foods: Sequence[OwnerFood] = (),
         previous: Optional[PhotoAnalysis] = None,
         corrections: Sequence[str] = (),
+        local_now: Optional[datetime] = None,
     ) -> PhotoAnalysis:
         """Analyze photos with an optional caption, or, with no images, the
-        owner's text description of a meal (passed as ``caption``)."""
+        owner's text description of a meal (passed as ``caption``).
+
+        ``local_now`` is when he sent his latest words, in his timezone; words
+        such as «вчера» are counted from it. Without it no meal time is read.
+        """
         words = caption.strip() if caption else ""
         if not images and not words:
             raise ValueError("Nothing to analyze: no images and no description")
         content: list[dict[str, Any]] = []
-        # The owner's foods change rarely, so they go before the images.
+        # What changes least goes first, so that requests share a prefix: the
+        # owner's foods change rarely, the local time changes every minute.
         if owner_foods:
             content.append({"type": "text", "text": owner_foods_text(owner_foods)})
         for number, image in enumerate(images, 1):
@@ -786,21 +960,41 @@ class PhotoAnalyzer:
             content.append(
                 {"type": "text", "text": correction_text(previous, corrections)}
             )
-        system = f"{SYSTEM_PROMPT}\nThe current date is {self._today().isoformat()}."
+        content.append({"type": "text", "text": _local_time_text(local_now)})
+        run = _Run(self._model)
+        recorded = False
+        try:
+            record = await self._record(content, run)
+            recorded = True
+        finally:
+            run.log(recorded)
+        analysis = parse_analysis(record, owner_foods, local_now)
+        if analysis.eaten_at is None and previous is not None:
+            # A correction of a weight must not lose the time he gave before.
+            analysis = replace(analysis, eaten_at=previous.eaten_at)
+        return analysis
+
+    async def _record(self, content: list[dict[str, Any]], run: _Run) -> Any:
+        """The model's record_foods input, resuming paused search turns."""
         messages: list[dict[str, Any]] = [{"role": "user", "content": content}]
+        tools = self._tools
+        container: dict[str, str] = {}
         for _ in range(MAX_CONTINUATIONS + 1):
+            run.requests += 1
             try:
                 response = await self._client.messages.create(
                     model=self._model,
                     max_tokens=16000,
-                    system=system,
+                    system=SYSTEM_PROMPT,
                     messages=messages,
-                    tools=self._tools,
+                    tools=tools,
                     output_config={"effort": self._effort},
+                    **container,
                 )
             except anthropic.APIError as exc:
                 logger.warning("Photo analysis request failed: %s", type(exc).__name__)
                 raise PhotoUnavailable("Claude request failed") from exc
+            run.add(response)
             record = next(
                 (
                     block.input
@@ -810,21 +1004,40 @@ class PhotoAnalyzer:
                 None,
             )
             if record is not None:
-                return parse_analysis(record, owner_foods)
+                return record
             if response.stop_reason != "pause_turn":
                 break
-            # A long search turn was paused; send it back unchanged to resume.
-            messages.append({"role": "assistant", "content": response.content})
+            # A long search turn was paused.
+            tools = tools_for(self._model, run.max_uses)
+            if run.max_uses:
+                # Send it back unchanged to resume, in the container where the
+                # code that filters the results was running.
+                messages.append({"role": "assistant", "content": response.content})
+                if response.container is not None:
+                    container = {"container": response.container.id}
+            else:
+                # Code used up the searches. Resuming would need the search
+                # tool (a call may be pending) with a max_uses of at least 1,
+                # which is one search more on every resumption. So the turn is
+                # abandoned and the original request repeated without search.
+                paused = [
+                    block
+                    for blocks in (
+                        *(m["content"] for m in messages[1:]),
+                        response.content,
+                    )
+                    for block in blocks
+                ]
+                messages = [
+                    {"role": "user", "content": _without_search(content, paused)}
+                ]
+                container = {}
         logger.warning(
             "Photo analysis returned no record stop_reason=%s request_id=%s",
             response.stop_reason,
             response._request_id,
         )
         raise PhotoUnavailable(f"Analysis stopped: {response.stop_reason}")
-
-    @staticmethod
-    def _today() -> date:
-        return datetime.now(timezone.utc).date()
 
 
 def build_analyzer(

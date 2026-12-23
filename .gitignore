@@ -15,3 +15,5 @@ data/
 
 config/token.txt
 .claude/settings.local.json
+
+node_modules/

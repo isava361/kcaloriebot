@@ -2,7 +2,8 @@
 
 KCalorieBot is a private-chat Telegram bot for recording food, tracking calories
 and macronutrients, and reusing saved favorite foods. It stores data in SQLite
-and assigns entries to calendar days using each user's IANA timezone.
+and assigns entries to calendar days using each user's IANA timezone. The bot and
+its Mini App speak Russian.
 
 The bot uses Telegram long polling. It does not need a public domain, TLS
 certificate, Nginx, or an inbound firewall port.
@@ -16,7 +17,7 @@ SQLite database. The Mini App needs a public HTTPS address; see
 
 Apple Health export is available through an iPhone Shortcut, installed from a
 published iCloud link and holding the user's own export key. Open
-**Settings → Apple Health** in a private chat (or send `/health connect`) to get
+**Настройки → Apple Health** in a private chat (or send `/health connect`) to get
 a personal export key and setup instructions. It transfers nutrition and weight
 through the Mini App HTTPS server, tracks confirmed samples, and pauses
 interrupted or changed records for review. The export window starts at a given
@@ -86,6 +87,7 @@ Add the following values:
 BOT_TOKEN=replace-with-the-token-from-botfather
 DATABASE_PATH=/var/lib/kcaloriebot/kcaloriebot.db
 LOG_LEVEL=INFO
+ADMIN_USER_ID=your-numeric-telegram-user-id
 ```
 
 Do not commit the real token to Git. If a token is exposed, revoke it in
@@ -94,6 +96,18 @@ BotFather and generate a replacement.
 `DATABASE_PATH` and `LOG_LEVEL` are optional when running manually. The service
 uses an explicit database path so application updates and user data remain
 separate.
+
+`ADMIN_USER_ID` is the numeric Telegram ID of the one account that may use the
+admin command `/users`. It is optional: without it nobody is an administrator.
+`AI_USER_IDS` lists the accounts whose photos and meal descriptions may be sent
+to Claude at the key owner's expense, separated by commas or spaces; without it
+only `ADMIN_USER_ID` has that access. It matters only when `ANTHROPIC_API_KEY`
+is set, see [Logging food from a photo](#logging-food-from-a-photo).
+
+**Upgrading an existing deployment:** the administrator's ID used to be written
+in the code and no longer is. Add `ADMIN_USER_ID` to `/etc/kcaloriebot.env`
+before updating; otherwise `/users` and food recognition stop working for
+everyone, and the bot logs a warning if an Anthropic key is set.
 
 `LOG_LEVEL` applies only to the application's own logger. HTTP client and
 Telegram library loggers are capped at WARNING because their request logs
@@ -464,54 +478,84 @@ again; the application does not discard pending updates on startup.
 
 Start a private chat with the bot and send `/start`. The required first prompt
 records an IANA timezone such as `Europe/Moscow`; an unambiguous city such as
-`New York` also works. Use the `Update Timezone` menu option or
-`/updatetimezone` to change it and `/cancel` to leave an active workflow.
-`/start` resumes an unfinished prompt instead of silently discarding it, also
-after a restart. A draft left untouched for three hours expires automatically:
-the next message is then handled as a normal menu choice or quick add instead of
-as an answer to the old prompt. Diary, statistics, and favorites navigation
-buttons keep working while a prompt is open.
+`New York` also works. Use `Настройки → Часовой пояс` or `/updatetimezone` to
+change it and `/cancel` to leave an active workflow. `/start` resumes an
+unfinished prompt instead of silently discarding it, also after a restart. A
+draft left untouched for three hours expires automatically: the next message is
+then handled as a normal menu choice or quick add instead of as an answer to the
+old prompt. Diary, statistics, and favorites navigation buttons keep working
+while a prompt is open.
+
+The main keyboard has `Добавить еду`, `Дневник`, `Недавнее`, `Избранное`,
+`Статистика` (week, month, weight) and `Настройки` (goal, timezone, reminders,
+Apple Health, export). At startup the bot also registers its commands, so
+Telegram lists them in the chat's menu: `/start`, `/add`, `/weight`, `/app` (when
+the Mini App is configured), `/health`, `/updatetimezone` and `/cancel`; `/users`
+is listed only for the administrator, once he has opened a chat with the bot.
+
+Buttons of the earlier English keyboards, which Telegram may keep on screen,
+still work: `LEGACY_LABELS` in `kcaloriebot/render.py` maps them to the current
+ones.
 
 ### Logging food
 
 The fastest way to log is a single message: a name, calories per 100g, and the
-serving weight in grams, for example `oatmeal 370 60` or
-`буханка 250 ккал 150 г`. Units (`kcal`/`g` and their Russian forms) are
-optional and may fix the value order; without units the first number is
-calories and the second is grams. Optional macro tokens add protein, fat, and
-carbs per 100g: `bread 250 150 p8 f3 c47` (or `б`/`ж`/`у`). The `/add` command
-accepts the same format. The bot owner can also describe a meal in plain words
-when photo recognition is configured; see
+serving weight in grams, for example `овсянка 370 60` or
+`буханка 250 ккал 150 г`. Units (`ккал`/`г` and `kcal`/`g`) are optional and may
+fix the value order; without units the first number is calories and the second
+is grams. Optional macro tokens add protein, fat, and carbs per 100g:
+`хлеб 250 150 б8 ж3 у47` (or `p`/`f`/`c`). The `/add` command accepts the same
+format. The accounts with food recognition can also describe a meal in plain
+words; see
 [Logging food from a text description](#logging-food-from-a-text-description).
 
-Every saved entry replies with a receipt: the food, amount, calories, macros,
-the entry time, and today's progress, together with inline `Undo` (deletes the
-entry, valid for 15 minutes), `Edit` (opens the full entry editor), and — for
-named foods — `Save as favorite` buttons. Saving a favorite whose name already
+A calorie number without a unit that is above 0 and at most 10 is not logged:
+in `творог 5 200 г` or `кефир 1 250 г` it is a fat percentage or a count. Such a
+message goes to Claude for accounts with food recognition; everyone else is told
+how to write it unambiguously: `творог 121 ккал 200 г`. `/add` and the Mini App
+always give that hint. An explicit `чай 1 ккал 200 г` and a zero
+(`кола zero 0 330`) are logged as written.
+
+Every saved entry replies with a receipt: the food, amount, calories, macros and
+today's progress, together with inline `Отменить` (deletes the entry, valid for
+15 minutes), `Изменить` (opens the full entry editor), and — for named foods —
+`В избранное` buttons. When the entry belongs to another day, for example a
+message sent before midnight and processed after it, the receipt names that day
+and shows its total instead of today's. Saving a favorite whose name already
 exists updates that favorite's values.
 
-The `Add Food` menu starts the step-by-step wizard instead. At the calories
-step, `Per Serving` switches the draft to serving mode: calories and macros
-are then entered per one serving (a whole pizza, a sandwich) without the
-per-100g limits, and the amount is a serving count such as `0.5`, `1`, or `2`.
-If the entered food name matches a saved favorite, the bot offers to reuse its
-nutrition values and asks only for the amount; choose `Enter Manually` to type
-new values. `Recent Foods` lists the latest distinct foods so a repeated meal
-is two taps: pick the food, then send the amount or choose `Same as last time`.
+`Добавить еду` starts the step-by-step wizard instead. At the calories step,
+`На порцию` switches the draft to serving mode: calories and macros are then
+entered per one serving (a whole pizza, a sandwich) without the per-100g limits,
+and the amount is a serving count such as `0,5`, `1`, or `2`. If the entered food
+name matches a saved favorite, the bot offers to reuse its nutrition values and
+asks only for the amount; choose `Ввести вручную` to type new values. `Недавнее`
+lists the latest distinct foods so a repeated meal is two taps: pick the food,
+then send the amount or choose `Как в прошлый раз`.
 
 ### Logging food from a photo
 
 When `ANTHROPIC_API_KEY` is set in `/etc/kcaloriebot.env` (plus
 `ANTHROPIC_WORKSPACE_ID` if the key is not scoped to a workspace), photos sent
-by the bot owner (`ADMIN_USER_ID` in `kcaloriebot/bot.py`) are analyzed by Claude
+by the accounts listed in `AI_USER_IDS` (Telegram user IDs separated by
+commas; by default only `ADMIN_USER_ID`) are analyzed by Claude
 (`claude-haiku-5-5` at effort `high` by default; override with `PHOTO_MODEL`
 and `PHOTO_EFFORT` — `low`, `medium`, `high`, `xhigh` or `max`). A caption
 such as `200 г` or `творог 5%` refines the estimate. For branded products or
-chain dishes without a visible label, Claude may run up to three web searches
-per photo ($10 per 1,000 searches on top of token costs). Sonnet, Opus and
-Fable models from 4.6 on get the web search version that filters results
-before they reach the model; other models get the basic one. Photos from anyone
-else, or with no key configured, are not sent anywhere.
+chain dishes without a visible label, Claude may search the web ($10 per 1,000
+searches on top of token costs): at most three searches per analysis
+(`MAX_WEB_SEARCHES` in `kcaloriebot/photo_ai.py`), counted over all requests it
+takes when the API pauses a long search. Every correction is a new analysis
+with its own three. Haiku from 5.5 on and Sonnet, Opus and Fable from 4.6 on
+get the web search version that filters results before they reach the model;
+other models get the basic one. If the filtering code has used up the searches
+when the API pauses, the bot repeats the request once without web search
+instead of allowing a fourth. Photos from anyone else, or with no key
+configured, are not sent anywhere.
+
+Every analysis writes one `INFO` line to the log: the model, input, output and
+cache tokens, the number of searches and API requests, and the duration. It
+never contains photos, captions or food names.
 
 Several photos sent as one Telegram album (say, the dish and its package
 label) are analyzed together as one request and answered with one proposal.
@@ -559,11 +603,22 @@ far and posts a new proposal; the old one loses its buttons. Only replies to a
 proposal count as corrections, so quick-add, menu buttons and input prompts
 work as usual.
 
-`Записать` logs every food (and the weight) at the time the photo was sent and
-replaces the proposal with one summary: what was saved, today's progress, and
-for each entry a button that opens it for editing plus an `Убрать` (undo)
-button. `Убрать` deletes that one entry and keeps the summary with the rest; it
-works for 15 minutes, like `Undo` on a receipt, and survives a restart. Pending
+The meal is logged at the time the photo was sent, unless the caption or a
+reply names another one: «на завтрак», «вчера вечером», «в 14:30», «это было
+вчера». Claude converts such words to a local time (a meal without a clock time
+gets a typical hour: breakfast 09:00, lunch 13:00, dinner 19:00), counted from
+when the words were sent. A time still ahead today means yesterday's, or is
+ignored when a later meal is only planned; a time in the future or more than a
+year ago is never used. The proposal shows the time whenever it differs from
+the time of the message, a reply can change it, and other corrections keep it.
+
+`Записать` logs every food (and the weight) together, or nothing if the
+database cannot be written; the bot then says so, and the button works again.
+It replaces the proposal with one summary: what was saved, the progress of the
+day it was logged to, and for each entry a button that opens it for editing
+plus an `Убрать` (undo) button. `Убрать` deletes that one entry and keeps the
+summary with the rest; it
+works for 15 minutes, like `Отменить` on a receipt, and survives a restart. Pending
 proposals are kept in memory only, for up to 24 hours (at most
 20 at a time, holding at most 100 MB of photos); after a restart or once
 expired, their buttons and replies answer that the photo (or description)
@@ -579,9 +634,9 @@ reads the message (with the owner's saved and recent foods, and web search for
 branded products) and the bot replies to it with one proposal and the
 `Записать` / `Отмена` buttons. Corrections and answers work the same way, by
 replying to the proposal or to the original message; Claude then reads the
-same description again with all replies so far. `Записать` logs the entries
-at the time the message was sent; a time named in the text («на завтрак»,
-«вчера вечером») is not used yet.
+same description again with all replies so far. A time named in the text («на
+завтрак», «вчера вечером») is used in the same way as one in a caption;
+otherwise the entries are logged at the time the message was sent.
 
 What the owner states (a weight, his own calories) is taken as given. A
 portion he did not weigh («тарелка борща», «два куска хлеба») is Claude's
@@ -609,53 +664,54 @@ is never sent anywhere.
 
 ### Favorites and servings
 
-Favorites store nutrition per 100g by default. `To Serving` in the favorite
-view converts a per-100g favorite into a per-serving one: enter the weight of
-one serving and the stored values are converted. Serving favorites are logged
-by serving count (including fractions like `0.5`), and `Amend` edits their
-values per serving.
+Favorites store nutrition per 100g by default. `Задать вес порции` in the
+favorite view converts a per-100g favorite into a per-serving one: enter the
+weight of one serving and the stored values are converted. Serving favorites are
+logged by serving count (including fractions like `0,5`), and `Изменить КБЖУ`
+edits their values per serving.
 
 ### Goals, editing, and statistics
 
-`Settings → Daily goal` stores a calorie target and, optionally, daily protein,
-fat, and carbs targets in grams, all in one message: `2000` sets only the
-calorie goal (as before), `2000 p150 f70 c200` (or `б`/`ж`/`у`, in any order)
-sets everything, and `p150` alone changes just the protein goal. Goals you leave
-out keep their value, `p0` removes one macro goal, and `Remove` clears all of
-them. The prompt shows the current goals in the same format so they are easy to
-copy and edit. Every logged entry replies with today's total and the remaining
-budget, plus a `Today's macros` line for each macro goal, and the diary's
-today header shows the same progress above the entry list. When some of today's
-entries have no value for a macro, its known total is only a lower bound: the
-bot then says "at least" (receipts) or "remaining unknown" (diary) instead of
-showing a misleading remaining amount. The Mini App's goal dialog edits the
-same four goals.
+`Настройки → Цель` stores a calorie target and, optionally, daily protein, fat,
+and carbs targets in grams, all in one message: `2000` sets only the calorie
+goal, `2000 б150 ж70 у200` (or `p`/`f`/`c`, in any order) sets everything, and
+`б150` alone changes just the protein goal. Goals you leave out keep their value,
+`б0` removes one macro goal, and `Убрать цели` clears all of them. The prompt
+shows the current goals in the same format so they are easy to copy and edit.
+Every entry logged for today replies with today's total and the remaining budget,
+plus a `БЖУ сегодня` line for each macro goal, and the diary's today header shows
+the same progress above the entry list. When some of today's entries have no
+value for a macro, its known total is only a lower bound: the bot then says «не
+меньше» (receipts) or «остаток неизвестен» (diary) instead of showing a
+misleading remaining amount. The Mini App's goal dialog edits the same four
+goals.
 
-The diary is browsable by day: `Food Today` has previous/next-day arrows and a
-`Today` shortcut, entry buttons show the local time of each entry, and every
+The diary is browsable by day: `Дневник` has previous/next-day arrows and a
+`Сегодня` shortcut, entry buttons show the local time of each entry, and every
 day listed in week or month statistics is a button that opens that day's
 diary. Backdated entries are therefore reachable for editing on their own day.
 
 Entries can be fully corrected after logging from the entry view: the serving
-weight (or serving count), the entry time — `HH:MM` (local time on the entry's
-own day) or `YYYY-MM-DD HH:MM` to move it to another day — the name, and calories, protein,
+weight (or serving count), the entry time — `ЧЧ:ММ` (local time on the entry's
+own day) or `ДД.ММ.ГГГГ ЧЧ:ММ` to move it to another day (`2026-12-24 09:30`
+works too) — the name, and calories, protein,
 fat, and carbs (per 100g for weighed entries, per serving for serving-based
 ones). Future timestamps and dates more than a year old are rejected.
 
 ### Reminders and weekly summary
 
-Both are off by default and are configured under `Settings → Reminders`.
+Both are off by default and are configured under `Настройки → Напоминания`.
 
 - **Evening reminder**: choose a local time (`21:00`, `9.30`, or one of the
-  suggested buttons; `Off` turns it off). If nothing is in your diary for the
-  current local day by then, the bot sends one nudge with an `Add food` button.
+  suggested buttons; `Выключить` turns it off). If nothing is in your diary for the
+  current local day by then, the bot sends one nudge with a `Добавить еду` button.
   It never fires twice for the same local day and is skipped on days that
   already have an entry (weight measurements do not count). A time that has
   already passed when you set it starts the next day.
 - **Weekly summary**: every Monday from 09:00 local time, a short recap of the
   previous Monday–Sunday: days logged, average calories per logged day and the
   difference from the calorie goal, average intake for each macro goal (marked
-  "at least" when some entries lack the macro), the highest and lowest day,
+  «не меньше» when some entries lack the macro), the highest and lowest day,
   and the weight change between the week's first and last measurement. Weeks
   with neither food nor weight are skipped. Turning it on mid-week schedules the
   first summary for the next Monday.
@@ -672,7 +728,7 @@ who blocked the bot are skipped without affecting anyone else.
 
 ### Weight tracking
 
-The `Weight` button or `/weight 82.5` records a body-weight measurement in
+`Статистика → Вес` or `/weight 82,5` records a body-weight measurement in
 kilograms. Replies show the latest measurement, the floating average over the
 last 7 local days, and the difference against the previous 7 days once enough
 history exists.
@@ -680,8 +736,8 @@ history exists.
 ### Exporting data
 
 The diary page of a day and the week and month statistics each have an
-`Export CSV` button that sends the food entries of exactly that day, week or
-month as a file. **Settings → Export data** sends the whole history instead:
+`Экспорт в CSV` button that sends the food entries of exactly that day, week or
+month as a file. **Настройки → Экспорт данных** sends the whole history instead:
 all food entries plus a second file with the weight measurements.
 
 Food files have one row per entry (`date`, `time`, `name`, `grams`,
@@ -697,7 +753,7 @@ button contents are personal data.
 
 Week and month statistics are a per-day breakdown of days on which at least one
 entry was recorded, newest day first, paginated seven days per page with inline
-`Previous`/`Next` buttons. Month statistics open on the current month and offer
+`Назад`/`Дальше` buttons. Month statistics open on the current month and offer
 inline buttons to switch to adjacent months. Each day shows its calories,
 protein, fat, and carbs. Unknown macronutrients remain unknown; the bot marks a
 day's nutrient as partial when only some of its entries contain it. Entries use
