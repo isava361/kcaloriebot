@@ -177,3 +177,20 @@ localization (2.10).
 
 Still open from Part 2: nutrition lookup (2.5), weekly summary/reminder
 (2.8), CSV export (2.9), localization (2.10).
+
+## Part 4 — Shipped 2026-12-24
+
+- **Localization (2.10)**: the bot is Russian throughout, like photo
+  recognition, Apple Health and the Mini App: menus, prompts, receipts,
+  statistics, reminders, the weekly summary and validation errors, with correct
+  plurals, Russian dates and decimal commas. One language instead of the
+  two-language table sketched in 2.10. English buttons of keyboards still on
+  screen keep working through `LEGACY_LABELS` in `render.py`.
+- **Quick add** no longer logs a fat percentage or a count as calories
+  («творог 5 200 г»); it asks Claude or explains how to write it.
+- **Command menu**: the bot registers its commands at startup, `/users` only for
+  the administrator.
+- **Receipts** name the day of an entry that does not belong to today.
+- Shipped earlier and no longer open from Part 2: nutrition lookup (2.5, Open
+  Food Facts search in the Mini App and Claude for photos and descriptions),
+  weekly summary and reminder (2.8), CSV export (2.9).

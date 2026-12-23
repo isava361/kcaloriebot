@@ -12,7 +12,11 @@ from telegram.error import Forbidden, NetworkError, RetryAfter, TimedOut
 
 from kcaloriebot.database import Database
 from kcaloriebot.domain import DayStats, Goals, WeightRecord
-from kcaloriebot.bot import _stop_background_work, build_application
+from kcaloriebot.bot import (
+    _start_background_work,
+    _stop_background_work,
+    build_application,
+)
 from kcaloriebot.config import Settings
 from kcaloriebot.notifications import (
     Notifier,
@@ -91,7 +95,7 @@ class ReminderDeliveryTests(NotifierTestCase):
         await self.tick(at(2026, 11, 10, 18, 1))
         await self.tick(at(2026, 11, 10, 20, 30))
         self.assertEqual(1, len(self.sent_to(1)))
-        self.assertIn("Nothing logged today", self.sent_to(1)[0])
+        self.assertIn("Сегодня ещё нет записей", self.sent_to(1)[0])
         self.assertEqual(
             date(2026, 11, 10),
             self.database.get_notification_settings(1).reminder_sent_day,
@@ -239,12 +243,12 @@ class WeeklySummaryDeliveryTests(NotifierTestCase):
         texts = self.sent_to(1)
         self.assertEqual(1, len(texts))
         text = texts[0]
-        self.assertIn("Weekly summary · 2–8 Nov", text)
-        self.assertIn("Logged 3 of 7 days.", text)
-        self.assertIn("Average: 1483 kcal per logged day.", text)
-        self.assertIn("Highest: Thu 5 Nov, 2150 kcal.", text)
-        self.assertIn("Lowest: Tue 3 Nov, 1000 kcal.", text)
-        self.assertIn("Weight: 82.4 → 81.9 kg (-0.5 kg).", text)
+        self.assertIn("Итоги недели · 2–8 ноября", text)
+        self.assertIn("Дней с записями: 3 из 7.", text)
+        self.assertIn("В среднем за день с записями: 1483 ккал.", text)
+        self.assertIn("Больше всего: чт, 5 ноября — 2150 ккал.", text)
+        self.assertIn("Меньше всего: вт, 3 ноября — 1000 ккал.", text)
+        self.assertIn("Вес: 82,4 кг → 81,9 кг (-0,5 кг).", text)
 
     async def test_goals_are_compared_and_partial_macros_flagged(self) -> None:
         self.user(1)
@@ -253,10 +257,10 @@ class WeeklySummaryDeliveryTests(NotifierTestCase):
         self.database.set_weekly_summary(1, True, at(2026, 11, 4, 12))
         await self.tick(at(2026, 11, 9, 6))
         text = self.sent_to(1)[0]
-        self.assertIn("(goal 1500: 17 under)", text)
+        self.assertIn("(цель 1500, на 17 меньше)", text)
         # Thursday's cake has no protein, so the average is a lower bound.
-        self.assertIn("Protein: at least 38 g per logged day (goal 50 g).", text)
-        self.assertNotIn("Fat:", text)
+        self.assertIn("Белки: в среднем не меньше 38 г (цель 50 г).", text)
+        self.assertNotIn("Жиры:", text)
 
     async def test_empty_week_sends_nothing_but_is_handled(self) -> None:
         self.user(1)
@@ -299,8 +303,8 @@ class WeeklySummaryTextTests(unittest.TestCase):
         weight = WeightRecord(1, 1, 0, 80.0)
         text = weekly_summary_text(date(2026, 10, 26), (), Goals(), weight, weight)
         self.assertEqual(
-            "Weekly summary · 26 Oct – 1 Nov\nNo food logged.\n"
-            "Weight: 80.0 kg (one measurement).",
+            "Итоги недели · 26 октября – 1 ноября\nЗаписей о еде нет.\n"
+            "Вес: 80,0 кг (одно измерение).",
             text,
         )
 
@@ -308,8 +312,10 @@ class WeeklySummaryTextTests(unittest.TestCase):
         text = weekly_summary_text(
             date(2026, 11, 2), (self.day(3, 1800.0),), Goals(calories=2000.0)
         )
-        self.assertIn("Average: 1800 kcal per logged day (goal 2000: 200 under).", text)
-        self.assertNotIn("Highest", text)
+        self.assertIn(
+            "В среднем за день с записями: 1800 ккал (цель 2000, на 200 меньше).", text
+        )
+        self.assertNotIn("Больше всего", text)
 
     def test_macro_without_any_data_is_not_reported_as_zero(self) -> None:
         text = weekly_summary_text(
@@ -317,7 +323,7 @@ class WeeklySummaryTextTests(unittest.TestCase):
             (self.day(3, 1800.0), self.day(4, 1900.0)),
             Goals(protein=120.0),
         )
-        self.assertIn("Protein: not recorded (goal 120 g).", text)
+        self.assertIn("Белки: не указаны (цель 120 г).", text)
 
     def test_complete_macro_average(self) -> None:
         text = weekly_summary_text(
@@ -328,7 +334,7 @@ class WeeklySummaryTextTests(unittest.TestCase):
             ),
             Goals(protein=120.0),
         )
-        self.assertIn("Protein: 120 g per logged day (goal 120 g).", text)
+        self.assertIn("Белки: в среднем 120 г (цель 120 г).", text)
 
 
 class LifecycleTests(NotifierTestCase):
@@ -376,7 +382,7 @@ class LifecycleTests(NotifierTestCase):
             bot_token="123:test", database_path=self.database.path, log_level=20
         )
         application = build_application(settings, self.database)
-        self.assertIs(start_notifier, application.post_init)
+        self.assertIs(_start_background_work, application.post_init)
         self.assertIs(_stop_background_work, application.post_stop)
 
     async def test_shutdown_stops_photo_tasks_and_the_notifier(self) -> None:

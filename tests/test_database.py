@@ -20,6 +20,7 @@ from kcaloriebot.domain import (
     StateConflict,
     ValidationError,
 )
+from kcaloriebot.goal_plan import BodyProfile
 
 
 # The exact schema shipped as user_version 3, frozen for migration tests.
@@ -1099,6 +1100,63 @@ class SchemaTests(DatabaseTestCase):
         migrated.initialize()
         self.assertEqual(Goals(2000.0, 150.0, 70.0, 250.0), migrated.get_goals(1))
         self.assertEqual(21 * 60, migrated.get_notification_settings(1).reminder_minute)
+
+    def test_v11_database_gains_the_body_profile(self) -> None:
+        v11_path = Path(self.temporary_directory.name) / "version-eleven.db"
+
+        class StopAtV11(Exception):
+            pass
+
+        with mock.patch.object(
+            database_module, "_upgrade_v11_to_v12", side_effect=StopAtV11
+        ):
+            with self.assertRaises(StopAtV11):
+                Database(v11_path).initialize()
+        with sqlite3.connect(v11_path) as connection:
+            self.assertEqual(
+                11, connection.execute("PRAGMA user_version").fetchone()[0]
+            )
+            connection.execute(
+                "INSERT INTO users(user_id, timezone, reminder_minute, protein_goal, "
+                "created_at_utc, updated_at_utc) VALUES (1, 'UTC', 1260, 150, 1, 1)"
+            )
+        connection.close()
+
+        migrated = Database(v11_path)
+        migrated.initialize()
+        with sqlite3.connect(v11_path) as connection:
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+            integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
+        connection.close()
+        self.assertEqual((SCHEMA_VERSION, "ok"), (version, integrity))
+        self.assertEqual(Goals(protein=150.0), migrated.get_goals(1))
+        self.assertEqual(1260, migrated.get_notification_settings(1).reminder_minute)
+        self.assertIsNone(migrated.get_body_profile(1))
+        body = BodyProfile("female", 1990, 165.5, "light", "lose", 0.5)
+        migrated.set_body_profile(1, body, 2)
+        for assignment in (
+            "body_sex = 'other'",
+            "body_birth_year = 1800",
+            "body_height_cm = 10",
+            "body_activity = 'none'",
+            "body_target = 'win'",
+            "body_rate_kg_week = 1.5",
+        ):
+            with self.subTest(assignment), self.assertRaises(sqlite3.IntegrityError):
+                with migrated._connect() as connection:
+                    connection.execute(f"UPDATE users SET {assignment}")
+
+        # Re-running the step over an already migrated table is a no-op.
+        with sqlite3.connect(v11_path) as connection:
+            connection.execute("PRAGMA user_version = 11")
+        connection.close()
+        migrated.initialize()
+        self.assertEqual(body, migrated.get_body_profile(1))
+        migrated.set_body_profile(1, None)
+        self.assertIsNone(migrated.get_body_profile(1))
+        self.assertIsNone(migrated.get_body_profile(404))
+        with self.assertRaises(NotFound):
+            migrated.set_body_profile(404, body)
 
     def test_fresh_database_has_the_goal_columns(self) -> None:
         self.database.set_goals(1, Goals(protein=100.0), 2)

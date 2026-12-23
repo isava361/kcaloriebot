@@ -14,8 +14,10 @@ from kcaloriebot.config import ConfigError, Settings, load_settings
 from kcaloriebot.database import Database
 from kcaloriebot.food_search import (
     FoodSearch,
+    OpenFoodFacts,
     SearchBusy,
     SearchUnavailable,
+    normalize_barcode,
     product,
     products,
 )
@@ -142,6 +144,105 @@ class FoodSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[-1], ("гречка", 1))
 
 
+class BarcodeTests(unittest.IsolatedAsyncioTestCase):
+    def test_leading_zeros_do_not_matter(self):
+        for text, code in (
+            ("4601916007082", "4601916007082"),
+            # UPC-A, as printed, as EAN-13 and as GTIN-14.
+            ("034000470693", "0034000470693"),
+            ("0034000470693", "0034000470693"),
+            ("00034000470693", "0034000470693"),
+            ("96385074", "96385074"),
+            ("0000096385074", "96385074"),
+            ("00012345", "00012345"),
+            ("14601916007089", "14601916007089"),
+            # A wrong check digit still names a product.
+            ("4601916007083", "4601916007083"),
+        ):
+            self.assertEqual(normalize_barcode(text), code, text)
+        for text in ("1234567", "1" * 15, "46019160070a2", "0" * 13, "٤" * 13, ""):
+            self.assertIsNone(normalize_barcode(text), text)
+
+    async def test_cache_limits_and_failures(self):
+        clock, calls = Clock(), []
+
+        async def fetch_product(code):
+            calls.append(code)
+            if code == "11111111":
+                return None
+            if code == "22222222":
+                raise asyncio.TimeoutError
+            # The product API gives the brands as one text.
+            return {**hit(), "brands": "Мистраль, Mistral"}
+
+        search = FoodSearch(
+            None,
+            clock=clock,
+            fetch_product=fetch_product,
+            server_products_per_minute=4,
+            user_products_per_minute=3,
+        )
+        item = await search.lookup(1, "4601916007082")
+        self.assertEqual(item, product(hit()))
+        await search.lookup(2, "4601916007082")
+        self.assertIsNone(await search.lookup(1, "11111111"))
+        self.assertIsNone(await search.lookup(1, "11111111"))
+        self.assertEqual(calls, ["4601916007082", "11111111"])
+        with self.assertRaises(SearchUnavailable):
+            await search.lookup(1, "22222222")
+        with self.assertRaises(SearchBusy):
+            await search.lookup(1, "33333333")
+        await search.lookup(2, "33333333")
+        with self.assertRaises(SearchBusy):
+            await search.lookup(3, "44444444")
+        # Searches have a budget of their own.
+        self.assertTrue(search.server_limit.available())
+        # An unknown product may be added soon; a known one keeps a day.
+        clock.now += 3601
+        await search.lookup(1, "11111111")
+        await search.lookup(1, "4601916007082")
+        self.assertEqual(calls[-1], "11111111")
+
+    async def test_fetcher_understands_open_food_facts_answers(self):
+        answers = {
+            "ok": (200, {"code": "1", "status": 1, "product": hit()}),
+            "gone": (404, {"code": "1", "status": 0}),
+            "old": (200, {"status": 0}),
+            "bad": (200, {"status": 1}),
+            "down": (502, None),
+        }
+        requests = []
+
+        class Response:
+            def __init__(self, status, body):
+                self.status, self.body = status, body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_exc):
+                return None
+
+            async def json(self, content_type):
+                return self.body
+
+        class Session:
+            def get(self, url, params):
+                requests.append((url, params))
+                return Response(*answers[url.rsplit("/", 1)[1][:-5]])
+
+        fetcher = OpenFoodFacts()
+        fetcher.session = Session()
+        self.assertEqual((await fetcher.product("ok"))["product_name"], "Гречка")
+        self.assertIsNone(await fetcher.product("gone"))
+        self.assertIsNone(await fetcher.product("old"))
+        for code in ("bad", "down"):
+            with self.assertRaises(SearchUnavailable):
+                await fetcher.product(code)
+        # Only the code and the wanted fields leave the server.
+        self.assertEqual({tuple(params) for _, params in requests}, {("fields",)})
+
+
 class FoodSearchWebTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -158,7 +259,20 @@ class FoodSearchWebTests(unittest.IsolatedAsyncioTestCase):
                 "page_count": 1,
             }
 
-        self.search = FoodSearch(fetch, server_per_minute=100, user_per_minute=100)
+        async def fetch_product(code):
+            self.calls.append(code)
+            if code == "22222222":
+                raise SearchUnavailable("HTTP 502")
+            if code == "33333333":
+                return hit(**{"energy-kcal_100g": None})
+            return None if code == "11111111" else hit()
+
+        self.search = FoodSearch(
+            fetch,
+            server_per_minute=100,
+            user_per_minute=100,
+            fetch_product=fetch_product,
+        )
         self.client = await self.start(Settings(TOKEN, self.store.path, logging.INFO))
         self.headers = {"Authorization": "tma " + signed()}
 
@@ -203,6 +317,35 @@ class FoodSearchWebTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(response.status, 503)
         self.assertIn("не отвечает", (await response.json())["error"])
+
+    async def test_product_by_barcode(self):
+        async def get(code, headers=self.headers):
+            return await self.client.get(f"/api/products/{code}", headers=headers)
+
+        response = await get("4601916007082")
+        self.assertEqual(response.status, 200)
+        self.assertEqual(await response.json(), product(hit()))
+        self.assertEqual(self.calls, ["4601916007082"])
+        for code, status in (
+            ("123", 400),
+            ("46019160070ab", 400),
+            ("11111111", 404),
+            # Known, but without nutrition there is nothing to fill in.
+            ("33333333", 404),
+        ):
+            response = await get(code)
+            self.assertEqual(response.status, status, code)
+            self.assertRegex((await response.json())["error"], "[а-я]")
+        with self.assertLogs("kcaloriebot.web", logging.WARNING):
+            self.assertEqual((await get("22222222")).status, 503)
+        self.assertEqual((await get("4601916007082", {})).status, 401)
+        self.search.server_product_limit.limit = 0
+        self.assertEqual((await get("55555555")).status, 429)
+        client = await self.start(
+            Settings(TOKEN, self.store.path, logging.INFO, food_search=False)
+        )
+        response = await client.get("/api/products/4601916007082", headers=self.headers)
+        self.assertEqual(response.status, 404)
 
     async def test_busy_search_is_429(self):
         self.search.server_limit.limit = 0

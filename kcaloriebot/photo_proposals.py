@@ -17,6 +17,8 @@ from .domain import (
     FoodEntry,
     NutritionTotals,
     WeightRecord,
+    local_date,
+    local_datetime,
     scale_per_100,
     scale_per_serving,
 )
@@ -28,7 +30,7 @@ from .photo_ai import (
     PhotoAnalysis,
     PhotoImage,
 )
-from .render import number, short
+from .render import kg_text, named_day, number, short
 
 # Long enough to confirm a meal photo later in the day; the caps bound the
 # image bytes held for corrections (an album keeps all of its photos).
@@ -58,6 +60,7 @@ class PhotoProposal:
     # No images for a text description; ``caption`` is then the description.
     images: tuple[PhotoImage, ...]
     caption: Optional[str]
+    # When it is logged: the time his words name, else when he sent it.
     eaten_at_utc: int
     analysis: PhotoAnalysis
     # The owner's foods the analysis was given; corrections reuse the same
@@ -77,6 +80,22 @@ class PhotoProposal:
     # Proposed from a text description rather than photos; it changes only
     # the wording of the bot's messages.
     from_text: bool = False
+    # When he sent the photo or description; with the timezone it tells
+    # whether the time of the meal is worth pointing out.
+    sent_at_utc: Optional[int] = None
+    timezone_name: Optional[str] = None
+
+    def meal_time(self, now_utc: int) -> str:
+        """The time it will be logged at, or "" when that is when he sent it."""
+        if (
+            self.timezone_name is None
+            or self.sent_at_utc is None
+            or self.eaten_at_utc // 60 == self.sent_at_utc // 60
+        ):
+            return ""
+        local = local_datetime(self.eaten_at_utc, self.timezone_name)
+        day = named_day(local.date(), local_date(now_utc, self.timezone_name))
+        return f"{day}, {local:%H:%M}"
 
     def show_in(self, message: Any) -> None:
         self.message = message
@@ -85,6 +104,7 @@ class PhotoProposal:
             self.message_ids.add(message_id)
 
     def close(self, state: str) -> None:
+        """Finish with it for good; a save that may still fail only sets state."""
         self.state = state
         self.busy = False
         self.images = ()
@@ -223,28 +243,31 @@ def _serving_totals(food: FoodGuess) -> NutritionTotals:
     )
 
 
-def _food_line(food: FoodGuess) -> tuple[str, Any]:
-    note = _estimate_note(food)
+def food_totals(food: FoodGuess) -> Optional[NutritionTotals]:
+    """What is shown and logged for one food; None while its weight is unknown."""
     if food.servings is not None:
-        totals = _serving_totals(food)
-        line = f"• {food.name} — {_amount(totals)} · {totals.calories:.0f} ккал"
-        if (totals.protein, totals.fat, totals.carbs) != (None, None, None):
-            line += f" · {_macros(totals.protein, totals.fat, totals.carbs)}"
-        return line + note, totals
+        return _serving_totals(food)
     if food.grams is None:
-        return (
-            f"• {food.name} — вес не указан · "
-            f"{food.calories_per_100g:.0f} ккал на 100 г{note}",
-            None,
-        )
-    totals = scale_per_100(
+        return None
+    return scale_per_100(
         food.calories_per_100g,
         food.grams,
         food.protein_per_100g,
         food.fat_per_100g,
         food.carbs_per_100g,
     )
-    line = f"• {food.name} — {number(food.grams)} г · {totals.calories:.0f} ккал"
+
+
+def _food_line(food: FoodGuess) -> tuple[str, Optional[NutritionTotals]]:
+    note = _estimate_note(food)
+    totals = food_totals(food)
+    if totals is None:
+        return (
+            f"• {food.name} — вес не указан · "
+            f"{food.calories_per_100g:.0f} ккал на 100 г{note}",
+            None,
+        )
+    line = f"• {food.name} — {_amount(totals)} · {totals.calories:.0f} ккал"
     if (totals.protein, totals.fat, totals.carbs) != (None, None, None):
         line += f" · {_macros(totals.protein, totals.fat, totals.carbs)}"
     return line + note, totals
@@ -259,7 +282,9 @@ def _names(names: Iterable[str]) -> str:
     return ", ".join(f"«{short(name, 40)}»" for name in names)
 
 
-def proposal_text(analysis: PhotoAnalysis, prefix: str = "") -> str:
+def proposal_text(
+    analysis: PhotoAnalysis, prefix: str = "", meal_time: str = ""
+) -> str:
     lines = [prefix] if prefix else []
     if analysis.comment:
         lines.append(analysis.comment)
@@ -282,7 +307,9 @@ def proposal_text(analysis: PhotoAnalysis, prefix: str = "") -> str:
             total_line += f" · {_macros(*macros)}"
         lines.append(total_line)
     if analysis.weight_kg is not None:
-        lines.append(f"Вес на весах: {analysis.weight_kg:.1f} кг")
+        lines.append(f"Вес на весах: {kg_text(analysis.weight_kg)}")
+    if meal_time:
+        lines.append(f"Время: {meal_time}")
     if missing:
         lines.extend(
             [
@@ -337,7 +364,7 @@ def saved_text(
             for entry in entries
         )
     if weight is not None:
-        lines.append(f"Вес записан: {weight.weight_kg:.1f} кг")
+        lines.append(f"Вес записан: {kg_text(weight.weight_kg)}")
     if progress:
         lines.append(progress)
     return "\n".join(lines)
@@ -369,7 +396,7 @@ def saved_keyboard(
         rows.append(
             [
                 InlineKeyboardButton(
-                    f"Вес {weight.weight_kg:.1f} кг",
+                    f"Вес {kg_text(weight.weight_kg)}",
                     callback_data=f"weight:view:{weight.weight_id}",
                 ),
                 InlineKeyboardButton(

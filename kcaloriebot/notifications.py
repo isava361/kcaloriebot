@@ -29,6 +29,7 @@ from telegram.error import Forbidden, NetworkError, RetryAfter, TelegramError
 
 from .database import Database
 from .domain import (
+    NUTRIENT_LABELS,
     DayStats,
     Goals,
     NotificationSettings,
@@ -37,14 +38,15 @@ from .domain import (
     summary_due_week,
     week_bounds,
 )
+from .render import ADD_FOOD, day_text, kg_change, kg_text, weekday_text
 
 logger = logging.getLogger(__name__)
 
 TICK_SECONDS = 60
 
 REMINDER_TEXT = (
-    "Nothing logged today yet. Log a meal with a quick entry such as "
-    "oatmeal 370 60, or tap Add food."
+    "Сегодня ещё нет записей. Отправьте еду одним сообщением, например: "
+    f"овсянка 370 60, или нажмите «{ADD_FOOD}»."
 )
 
 # httpx errors raised before the request left this process.
@@ -54,27 +56,33 @@ _NOT_SENT_CAUSES = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 def reminder_markup() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
-            [InlineKeyboardButton("Add food", callback_data="menu:add")],
-            [InlineKeyboardButton("Reminder settings", callback_data="menu:reminders")],
+            [InlineKeyboardButton(ADD_FOOD, callback_data="menu:add")],
+            [
+                InlineKeyboardButton(
+                    "Настройки напоминаний", callback_data="menu:reminders"
+                )
+            ],
         ]
     )
 
 
 def summary_markup() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
-        [[InlineKeyboardButton("Reminder settings", callback_data="menu:reminders")]]
+        [
+            [
+                InlineKeyboardButton(
+                    "Настройки напоминаний", callback_data="menu:reminders"
+                )
+            ]
+        ]
     )
 
 
 def _week_label(week_start: date) -> str:
     end = week_start + timedelta(days=6)
     if week_start.month == end.month:
-        return f"{week_start.day}–{end.day} {end:%b}"
-    return f"{week_start.day} {week_start:%b} – {end.day} {end:%b}"
-
-
-def _day_label(day: date) -> str:
-    return f"{day:%a} {day.day} {day:%b}"
+        return f"{week_start.day}–{day_text(end, end)}"
+    return f"{day_text(week_start, end)} – {day_text(end, end)}"
 
 
 def weekly_summary_text(
@@ -88,19 +96,22 @@ def weekly_summary_text(
     to report (no food and no weight logged)."""
     if not days and first_weight is None:
         return None
-    lines = [f"Weekly summary · {_week_label(week_start)}"]
+    lines = [f"Итоги недели · {_week_label(week_start)}"]
     if not days:
-        lines.append("No food logged.")
+        lines.append("Записей о еде нет.")
     else:
-        lines.append(f"Logged {len(days)} of 7 days.")
+        lines.append(f"Дней с записями: {len(days)} из 7.")
         average = sum(day.calories for day in days) / len(days)
-        line = f"Average: {average:.0f} kcal per logged day"
+        line = f"В среднем за день с записями: {average:.0f} ккал"
         if goals.calories is not None:
             difference = average - goals.calories
-            direction = "over" if difference > 0 else "under"
-            line += f" (goal {goals.calories:.0f}: {abs(difference):.0f} {direction})"
+            direction = "больше" if difference > 0 else "меньше"
+            line += (
+                f" (цель {goals.calories:.0f}, на {abs(difference):.0f} {direction})"
+            )
         lines.append(line + ".")
-        for label, key in (("Protein", "protein"), ("Fat", "fat"), ("Carbs", "carbs")):
+        for key in ("protein", "fat", "carbs"):
+            label = NUTRIENT_LABELS[key]
             goal = getattr(goals, key)
             if goal is None:
                 continue
@@ -109,25 +120,27 @@ def weekly_summary_text(
                 getattr(day, f"{key}_coverage") < day.entry_count for day in days
             )
             if partial and known == 0:
-                lines.append(f"{label}: not recorded (goal {goal:.0f} g).")
+                lines.append(f"{label}: не указаны (цель {goal:.0f} г).")
                 continue
-            amount = f"at least {known:.0f}" if partial else f"{known:.0f}"
-            lines.append(f"{label}: {amount} g per logged day (goal {goal:.0f} g).")
+            amount = f"не меньше {known:.0f}" if partial else f"{known:.0f}"
+            lines.append(f"{label}: в среднем {amount} г (цель {goal:.0f} г).")
         if len(days) > 1:
             highest = max(days, key=lambda day: (day.calories, day.day))
             lowest = min(days, key=lambda day: (day.calories, day.day))
             lines.append(
-                f"Highest: {_day_label(highest.day)}, {highest.calories:.0f} kcal. "
-                f"Lowest: {_day_label(lowest.day)}, {lowest.calories:.0f} kcal."
+                f"Больше всего: {weekday_text(highest.day)} — "
+                f"{highest.calories:.0f} ккал. "
+                f"Меньше всего: {weekday_text(lowest.day)} — "
+                f"{lowest.calories:.0f} ккал."
             )
     if first_weight is not None and last_weight is not None:
         if first_weight.weight_id == last_weight.weight_id:
-            lines.append(f"Weight: {last_weight.weight_kg:.1f} kg (one measurement).")
+            lines.append(f"Вес: {kg_text(last_weight.weight_kg)} (одно измерение).")
         else:
             change = last_weight.weight_kg - first_weight.weight_kg
             lines.append(
-                f"Weight: {first_weight.weight_kg:.1f} → "
-                f"{last_weight.weight_kg:.1f} kg ({change:+.1f} kg)."
+                f"Вес: {kg_text(first_weight.weight_kg)} → "
+                f"{kg_text(last_weight.weight_kg)} ({kg_change(change)})."
             )
     return "\n".join(lines)
 

@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 from kcaloriebot.domain import (
     UNIT_100G,
     UNIT_SERVING,
+    AmbiguousQuickAdd,
     Ingredient,
     NutritionTotals,
     QuickAdd,
@@ -179,6 +180,18 @@ class NutritionTests(unittest.TestCase):
         self.assertEqual(100.0, protein)
 
 
+class ErrorTextTests(unittest.TestCase):
+    def test_errors_name_the_nutrient_in_russian(self) -> None:
+        # Callers pass a nutrient key or its English name in any letter case.
+        for label in ("protein", "Protein", "Белки"):
+            with self.subTest(label=label):
+                with self.assertRaises(ValidationError) as error:
+                    parse_macro("101", label)
+                self.assertEqual("Белки: от 0 до 100 г на 100 г.", str(error.exception))
+        with self.assertRaisesRegex(ValidationError, "^Калории: не больше 10 000"):
+            parse_calories("10001")
+
+
 class ServingTests(unittest.TestCase):
     def test_parse_servings_accepts_fractions(self) -> None:
         self.assertEqual(0.5, parse_servings("0.5"))
@@ -334,6 +347,39 @@ class QuickAddParsingTests(unittest.TestCase):
             with self.subTest(text=text):
                 with self.assertRaises(ValidationError):
                     parse_quick_add(text)
+
+    def test_fat_percentage_or_count_is_not_taken_for_calories(self) -> None:
+        for text, shown in (
+            ("творог 5 200 г", "5"),
+            ("кефир 1 250 г", "1"),
+            ("молоко 3.2 200", "3,2"),
+            ("йогурт 2 125 г", "2"),
+            ("сметана 10 50", "10"),
+            ("кефир 250 г 1", "1"),
+        ):
+            with self.subTest(text=text):
+                with self.assertRaises(AmbiguousQuickAdd) as error:
+                    parse_quick_add(text)
+                message = str(error.exception)
+                self.assertIn("творог 121 ккал 200 г", message)
+                self.assertIn(f"«{shown} ккал»", message)
+        # The Mini App shows ValidationError texts as they are.
+        self.assertTrue(issubclass(AmbiguousQuickAdd, ValidationError))
+        self.assertEqual(
+            QuickAdd("творог", 121.0, 200.0), parse_quick_add("творог 121 ккал 200 г")
+        )
+
+    def test_low_calories_with_a_unit_and_zero_are_logged(self) -> None:
+        for text, calories, grams in (
+            ("чай 5 ккал 200 г", 5.0, 200.0),
+            ("чай 200 г 1ккал", 1.0, 200.0),
+            ("кола zero 0 330", 0.0, 330.0),
+            ("огурец 15 100", 15.0, 100.0),
+        ):
+            with self.subTest(text=text):
+                quick = parse_quick_add(text)
+                self.assertEqual(calories, quick.calories_per_100g)
+                self.assertEqual(grams, quick.serving_grams)
 
 
 class DailyGoalParsingTests(unittest.TestCase):

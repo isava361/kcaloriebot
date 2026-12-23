@@ -3,18 +3,22 @@ from __future__ import annotations
 import asyncio
 import base64
 import math
+import sqlite3
 import tempfile
 import unittest
-from datetime import date, datetime, timezone
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest import mock
+from zoneinfo import ZoneInfo
 
+import anthropic
+import httpx
 from telegram.error import BadRequest
 
 from kcaloriebot.bot import (
-    ADMIN_USER_ID,
     MAIN_KEYBOARD,
     MAX_DESCRIPTION_CHARS,
     PHOTO_ALBUM_FULL_TEXT,
@@ -22,11 +26,13 @@ from kcaloriebot.bot import (
     PHOTO_EXPIRED_TEXT,
     PHOTO_FAILED_TEXT,
     PHOTO_RESTART_TEXT,
+    PHOTO_SAVE_FAILED_TEXT,
     TEXT_FAILED_TEXT,
     TEXT_REPLY_IGNORED_TEXT,
     TEXT_RESTART_TEXT,
     TEXT_TOO_LONG_TEXT,
     _stop_photo_tasks,
+    _today_progress,
     handle_photo,
     handle_photo_callback,
     handle_text,
@@ -41,6 +47,7 @@ from kcaloriebot.domain import (
     FoodEntry,
     NutritionTotals,
     ValidationError,
+    local_datetime,
     parse_quick_add,
 )
 from kcaloriebot.photo_ai import (
@@ -51,6 +58,7 @@ from kcaloriebot.photo_ai import (
     NUTRITION_SOURCES,
     RECORD_SCHEMA,
     RECORD_TOOL,
+    SYSTEM_PROMPT,
     FoodGuess,
     OwnerFood,
     PhotoAnalysis,
@@ -62,6 +70,7 @@ from kcaloriebot.photo_ai import (
     owner_food_line,
     owner_foods_from,
     parse_analysis,
+    parse_eaten_at,
 )
 from kcaloriebot.photo_proposals import (
     MAX_ALERT_CHARS,
@@ -96,6 +105,7 @@ class FakePhotoSize:
         return FakeTelegramFile(self.data)
 
 
+ADMIN_USER_ID = 100200300
 JPEG = PhotoImage(b"jpeg-bytes", "image/jpeg")
 
 
@@ -176,9 +186,14 @@ def photo_update(
     return update
 
 
+REPLIED_AT = datetime(2026, 10, 17, 12, 30, tzinfo=timezone.utc)
+MOSCOW = ZoneInfo("Europe/Moscow")
+
+
 def text_update(text: str, reply_to: Any = None) -> Any:
     update = make_update(user_id=ADMIN_USER_ID)
     message = ChatMessage(text)
+    message.date = REPLIED_AT
     message.reply_to_message = reply_to
     update.effective_message = message
     return update
@@ -249,10 +264,33 @@ class FakeMessages:
         return self.responses.pop(0)
 
 
-def response(stop_reason: str, *content: Any) -> Any:
+def response(
+    stop_reason: str, *content: Any, searches: int = 0, container: str | None = None
+) -> Any:
     return SimpleNamespace(
-        stop_reason=stop_reason, _request_id="req_test", content=list(content)
+        stop_reason=stop_reason,
+        _request_id="req_test",
+        content=list(content),
+        container=None if container is None else SimpleNamespace(id=container),
+        usage=SimpleNamespace(
+            input_tokens=1000,
+            output_tokens=50,
+            cache_read_input_tokens=None,
+            cache_creation_input_tokens=7,
+            server_tool_use=(
+                SimpleNamespace(web_search_requests=searches) if searches else None
+            ),
+        ),
     )
+
+
+def search_results(count: int, caller: str = "code_execution_20260120") -> list[Any]:
+    return [
+        SimpleNamespace(
+            type="web_search_tool_result", caller=SimpleNamespace(type=caller)
+        )
+        for _ in range(count)
+    ]
 
 
 def record_block(payload: dict[str, Any]) -> Any:
@@ -272,7 +310,6 @@ class PhotoAnalyzerTests(unittest.IsolatedAsyncioTestCase):
     async def test_request_sends_image_caption_tools_and_date(self) -> None:
         client, messages = fake_client(response("tool_use", record_block(EMPTY_RECORD)))
         analyzer = PhotoAnalyzer(client, "claude-test", "low")
-        analyzer._today = lambda: date(2026, 10, 17)
 
         analysis = await analyzer.analyze([PhotoImage(b"img", "image/png")], "200 г")
 
@@ -280,16 +317,21 @@ class PhotoAnalyzerTests(unittest.IsolatedAsyncioTestCase):
         kwargs = messages.calls[0]
         self.assertEqual("claude-test", kwargs["model"])
         self.assertEqual({"effort": "low"}, kwargs["output_config"])
-        self.assertIn("The current date is 2026-10-17.", kwargs["system"])
+        self.assertNotIn("container", kwargs)
+        # The system prompt is the same for every request.
+        self.assertEqual(SYSTEM_PROMPT, kwargs["system"])
         search, record = kwargs["tools"]
         self.assertEqual(
             ("web_search_20250305", 3), (search["type"], search["max_uses"])
         )
         self.assertEqual(("record_foods", True), (record["name"], record["strict"]))
-        image, caption = kwargs["messages"][0]["content"]
+        image, caption, when = kwargs["messages"][0]["content"]
         self.assertEqual("image/png", image["source"]["media_type"])
         self.assertEqual(b"img", base64.b64decode(image["source"]["data"]))
         self.assertEqual("Caption: 200 г", caption["text"])
+        today = datetime.now(timezone.utc).date().isoformat()
+        self.assertIn(f"The current date is {today}.", when["text"])
+        self.assertIn("leave eaten_at empty", when["text"])
 
     async def test_correction_sends_previous_answer_and_corrections(self) -> None:
         client, messages = fake_client(response("tool_use", record_block(EMPTY_RECORD)))
@@ -304,7 +346,7 @@ class PhotoAnalyzerTests(unittest.IsolatedAsyncioTestCase):
             corrections=("гречки было 150 г", "курица без масла"),
         )
 
-        image, caption, correction = messages.calls[0]["messages"][0]["content"]
+        image, caption, correction, _ = messages.calls[0]["messages"][0]["content"]
         self.assertEqual("Caption: обед", caption["text"])
         text = correction["text"]
         self.assertIn("- Гречка: 200 g; per 100 g: 110 kcal", text)
@@ -345,6 +387,153 @@ class PhotoAnalyzerTests(unittest.IsolatedAsyncioTestCase):
             await PhotoAnalyzer(client, "claude-test", "low").analyze([JPEG])
         self.assertEqual(4, len(messages.calls))
 
+    async def test_resuming_keeps_the_container_and_the_search_budget(self) -> None:
+        client, messages = fake_client(
+            response("pause_turn", *search_results(1), searches=1, container="c1"),
+            # Direct searches: the API counts those of a turn against max_uses
+            # itself, so they must not be subtracted a second time.
+            response("pause_turn", *search_results(1, "direct"), searches=1),
+            # A failed search is not billed, but it is used up all the same.
+            response("pause_turn", *search_results(1), container="c2"),
+            response("tool_use", record_block(EMPTY_RECORD)),
+        )
+
+        await PhotoAnalyzer(client, "claude-haiku-5-5", "low").analyze([JPEG])
+
+        self.assertEqual(
+            [
+                ("web_search_20260209", 3, None),
+                ("web_search_20260209", 2, "c1"),
+                ("web_search_20260209", 2, "c1"),
+                ("web_search_20260209", 1, "c2"),
+            ],
+            [
+                (
+                    call["tools"][0]["type"],
+                    call["tools"][0]["max_uses"],
+                    call.get("container"),
+                )
+                for call in messages.calls
+            ],
+        )
+        self.assertEqual(4, len(messages.calls[-1]["messages"]))
+
+    async def test_used_up_searches_end_in_a_request_without_search(self) -> None:
+        note = SimpleNamespace(type="text", text=" Сырок: 407 ккал на 100 г. ")
+        client, messages = fake_client(
+            response("pause_turn", note, *search_results(1), searches=1),
+            # The pending call would need the search tool to be resumed.
+            response(
+                "pause_turn",
+                *search_results(2),
+                SEARCH_BLOCK,
+                searches=2,
+                container="c",
+            ),
+            response("tool_use", record_block(EMPTY_RECORD)),
+        )
+
+        await PhotoAnalyzer(client, "claude-haiku-5-5", "low").analyze([JPEG], "сырок")
+
+        first, _, last = messages.calls
+        self.assertEqual([RECORD_TOOL], last["tools"])
+        self.assertNotIn("container", last)
+        (message,) = last["messages"]
+        original = first["messages"][0]["content"]
+        self.assertEqual(original, message["content"][:-1])
+        self.assertIn("no longer available", message["content"][-1]["text"])
+        self.assertIn("\nСырок: 407 ккал на 100 г.", message["content"][-1]["text"])
+
+    async def test_usage_is_logged_once_without_what_the_owner_sent(self) -> None:
+        payload = model_record(food_item(name="Гречка"), comment="Обед.")
+        client, _ = fake_client(
+            response("pause_turn", *search_results(2), searches=2),
+            response("tool_use", record_block(payload)),
+        )
+
+        with self.assertLogs("kcaloriebot.photo_ai", "INFO") as logs:
+            await PhotoAnalyzer(client, "claude-haiku-5-5", "low").analyze(
+                [JPEG], "гречка", local_now=REPLIED_AT
+            )
+
+        (line,) = logs.output
+        self.assertRegex(
+            line,
+            "^INFO:kcaloriebot.photo_ai:Food analysis model=claude-haiku-5-5 "
+            "recorded=True requests=2 input_tokens=2000 output_tokens=100 "
+            r"cache_read_tokens=0 cache_write_tokens=14 searches=2 duration=\d+\.\ds$",
+        )
+
+    async def test_usage_is_logged_when_the_analysis_fails_later(self) -> None:
+        error = anthropic.APIConnectionError(
+            request=httpx.Request("POST", "https://api.example")
+        )
+        client, messages = fake_client(response("pause_turn", *search_results(1)))
+        create = messages.create
+
+        async def create_or_fail(**kwargs: Any) -> Any:
+            if not messages.responses:
+                raise error
+            return await create(**kwargs)
+
+        messages.create = create_or_fail
+        analyzer = PhotoAnalyzer(client, "claude-haiku-5-5", "low")
+        with self.assertLogs("kcaloriebot.photo_ai", "INFO") as logs:
+            with self.assertRaises(PhotoUnavailable):
+                await analyzer.analyze([JPEG])
+        usage = [line for line in logs.output if "Food analysis" in line]
+        self.assertEqual(1, len(usage))
+        self.assertIn("recorded=False requests=2 input_tokens=1000", usage[0])
+
+        # No answer at all: nothing was used, so there is nothing to log.
+        with self.assertLogs("kcaloriebot.photo_ai", "INFO") as logs:
+            with self.assertRaises(PhotoUnavailable):
+                await analyzer.analyze([JPEG])
+        self.assertFalse([line for line in logs.output if "Food analysis" in line])
+
+    async def test_meal_time_is_read_from_words_and_kept_by_corrections(self) -> None:
+        now = datetime(2026, 10, 17, 20, 5, tzinfo=MOSCOW)
+        client, messages = fake_client(
+            *(
+                response(
+                    "tool_use", record_block(model_record(food_item(), eaten_at=value))
+                )
+                for value in ("2026-10-17T09:00", "", "2026-10-16T09:00")
+            )
+        )
+        analyzer = PhotoAnalyzer(client, "claude-test", "low")
+
+        first = await analyzer.analyze((), "на завтрак гречка", local_now=now)
+
+        self.assertEqual("2026-10-17T09:00", first.eaten_at)
+        content = messages.calls[0]["messages"][0]["content"]
+        # The changing time comes after everything that can stay the same.
+        self.assertEqual(
+            "His local time now: 2026-10-17T20:05, Saturday.", content[-1]["text"]
+        )
+        self.assertNotIn("2026-10-17", messages.calls[0]["system"])
+
+        # The model left the time out while correcting a weight.
+        kept = await analyzer.analyze(
+            (),
+            "на завтрак гречка",
+            previous=first,
+            corrections=("150 г",),
+            local_now=now + timedelta(days=1),
+        )
+        self.assertEqual("2026-10-17T09:00", kept.eaten_at)
+        content = messages.calls[1]["messages"][0]["content"]
+        self.assertIn("- eaten_at: 2026-10-17T09:00 (repeat it", content[-2]["text"])
+
+        moved = await analyzer.analyze(
+            (),
+            "на завтрак гречка",
+            previous=kept,
+            corrections=("150 г", "это было вчера"),
+            local_now=now,
+        )
+        self.assertEqual("2026-10-16T09:00", moved.eaten_at)
+
 
 class HandlePhotoTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
@@ -363,7 +552,11 @@ class HandlePhotoTests(unittest.IsolatedAsyncioTestCase):
         )
         self.context = SimpleNamespace(
             application=SimpleNamespace(
-                bot_data={"database": self.database, "photo_analyzer": self.analyzer}
+                bot_data={
+                    "database": self.database,
+                    "photo_analyzer": self.analyzer,
+                    "ai_user_ids": frozenset({ADMIN_USER_ID}),
+                }
             )
         )
         self.database.ensure_user(ADMIN_USER_ID, 1)
@@ -443,7 +636,9 @@ class HandlePhotoTests(unittest.IsolatedAsyncioTestCase):
         (summary, markup), *_ = first.callback_query.edits
         self.assertIn("Записано в дневник — 440 ккал:", summary)
         self.assertIn("• Гречка — 200 г · 220 ккал", summary)
-        self.assertIn("Today:", summary)
+        # The photo is from an earlier day, so today's progress would mislead.
+        self.assertIn("День: ", summary)
+        self.assertIn("Итого за этот день: 440 ккал.", summary)
         callbacks = keyboard_callbacks(markup)
         for entry in entries:
             self.assertIn(f"entry:view:{entry.entry_id}:0", callbacks)
@@ -461,7 +656,7 @@ class HandlePhotoTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Записано в дневник — 220 ккал:", text)
         self.assertIn(f"• {kept.name} — ", text)
         self.assertEqual(1, text.count("• "))
-        self.assertIn("Today:", text)
+        self.assertIn("День: ", text)
         self.assertEqual(
             [f"entry:view:{kept.entry_id}:0", drops[1]],
             keyboard_callbacks(kept_markup),
@@ -485,6 +680,131 @@ class HandlePhotoTests(unittest.IsolatedAsyncioTestCase):
             [("Всё убрано — в дневнике от этой записи ничего не осталось.", None)],
             last.callback_query.edits,
         )
+
+    async def test_log_meal_is_all_or_nothing(self) -> None:
+        soup = ("  Суп  ", NutritionTotals(100.0, 200.0, None, None, None))
+        for bad, weight in (
+            (("", soup[1]), None),
+            # Refused by the table itself, after the soup was inserted.
+            (("Чай", replace(soup[1], calories=-1.0)), None),
+            (soup, 0.0),
+        ):
+            with self.subTest(bad=bad, weight=weight):
+                with self.assertRaises((ValidationError, sqlite3.IntegrityError)):
+                    self.database.log_meal(7, 1000, [soup, bad], weight)
+                self.assertEqual([], self.entries(7))
+
+        entries, weighing = self.database.log_meal(7, 1000, iter([soup]), 81.4)
+        self.assertEqual(self.entries(7), list(entries))
+        self.assertEqual("Суп", entries[0].name)
+        self.assertEqual(self.database.latest_weight(7), weighing)
+        self.assertEqual(((), None), self.database.log_meal(7, 1000, []))
+
+    async def test_failed_save_logs_nothing_and_can_be_repeated(self) -> None:
+        self.analyzer.result = replace(self.analyzer.result, weight_kg=81.4)
+        update, proposal = await self.propose()
+        data = f"photo:save:{update.effective_message.message_id}"
+        insert, calls = Database._insert_entry, []
+
+        def locked_on_the_second(*args: Any) -> int:
+            calls.append(args)
+            if len(calls) == 2:
+                raise sqlite3.OperationalError("database is locked")
+            return insert(*args)
+
+        failed = tap(data, proposal)
+        with (
+            mock.patch.object(
+                Database, "_insert_entry", staticmethod(locked_on_the_second)
+            ),
+            self.assertLogs("kcaloriebot.bot", "ERROR"),
+        ):
+            await handle_photo_callback(failed, self.context)
+
+        self.assertEqual(2, len(calls))
+        self.assertEqual([], self.entries())
+        self.assertIsNone(self.database.latest_weight(ADMIN_USER_ID))
+        self.assertEqual(
+            [((PHOTO_SAVE_FAILED_TEXT,), {"show_alert": True})],
+            failed.callback_query.answers,
+        )
+        # The proposal and its buttons stay as they were.
+        self.assertEqual([], failed.callback_query.edits)
+
+        # It can still be corrected, with the photo, and then saved once.
+        correction = text_update("гречки было 150 г", reply_to=proposal)
+        await handle_text(correction, self.context)
+        await self.settle()
+        self.assertEqual((JPEG,), self.analyzer.calls[-1][0])
+        shown = correction.effective_message.sent[-1]
+        await asyncio.gather(
+            *(handle_photo_callback(tap(data, shown), self.context) for _ in range(2))
+        )
+        self.assertEqual(2, len(self.entries()))
+        self.assertEqual(81.4, self.database.latest_weight(ADMIN_USER_ID).weight_kg)
+
+    async def test_meal_time_from_words_is_shown_corrected_and_saved(self) -> None:
+        plain = self.analyzer.result
+        self.analyzer.result = replace(plain, eaten_at="2026-10-17T09:00")
+        update, proposal = await self.propose(caption="на завтрак")
+
+        self.assertEqual(
+            datetime(2026, 10, 17, 15, 0, tzinfo=MOSCOW),
+            self.analyzer.revisions[0]["local_now"],
+        )
+        self.assertIn("\nВремя: 17 октября", proposal.text)
+        self.assertIn(", 09:00\n", proposal.text)
+
+        self.analyzer.result = replace(plain, eaten_at="2026-10-16T09:00")
+        correction = text_update("это было вчера", reply_to=proposal)
+        await handle_text(correction, self.context)
+        await self.settle()
+        moved = correction.effective_message.sent[-1]
+        self.assertIn("\nВремя: 16 октября", moved.text)
+
+        # A correction that fails keeps the time as well.
+        self.analyzer.result = PhotoUnavailable("down")
+        again = text_update("без котлеты", reply_to=moved)
+        with self.assertLogs("kcaloriebot.bot", "WARNING"):
+            await handle_text(again, self.context)
+            await self.settle()
+        kept = again.effective_message.sent[-1]
+        self.assertIn("\nВремя: 16 октября", kept.text)
+
+        save = tap(f"photo:save:{update.effective_message.message_id}", kept)
+        await handle_photo_callback(save, self.context)
+        self.assertEqual(
+            {datetime(2026, 10, 16, 9, 0, tzinfo=MOSCOW)},
+            {local_datetime(e.eaten_at_utc, "Europe/Moscow") for e in self.entries()},
+        )
+        self.assertIn("День: 16 октября", save.callback_query.edits[-1][0])
+
+    async def test_summary_shows_the_progress_of_the_day_logged_to(self) -> None:
+        database = self.database
+        now = datetime(2026, 10, 17, 21, 0, tzinfo=MOSCOW)
+        epoch = int(now.timestamp())
+        database.add_entry(ADMIN_USER_ID, epoch - 3600, "Чай", 10, 100)
+        database.add_entry(ADMIN_USER_ID, epoch - 86400, "Суп", 50, 200)
+        database.set_daily_goal(ADMIN_USER_ID, 2000)
+        with mock.patch.object(Database, "now_epoch", staticmethod(lambda: epoch)):
+            today = await self.save_eaten_at(None)
+            self.assertIn(await _today_progress(database, ADMIN_USER_ID), today)
+            self.assertNotIn("День:", today)
+
+            yesterday = await self.save_eaten_at("2026-10-16T20:00")
+            self.assertTrue(
+                yesterday.endswith(
+                    "\nДень: вчера, 16 октября. Итого за этот день: 540 ккал."
+                ),
+                yesterday,
+            )
+
+    async def save_eaten_at(self, eaten_at: str | None) -> str:
+        self.analyzer.result = replace(self.analyzer.result, eaten_at=eaten_at)
+        update, proposal = await self.propose()
+        save = tap(f"photo:save:{update.effective_message.message_id}", proposal)
+        await handle_photo_callback(save, self.context)
+        return save.callback_query.edits[-1][0]
 
     async def test_remove_from_summary_expires_like_undo_and_handles_weight(
         self,
@@ -570,6 +890,7 @@ class HandlePhotoTests(unittest.IsolatedAsyncioTestCase):
                 "owner_foods": (),
                 "previous": old_analysis,
                 "corrections": ("гречки было 150 г",),
+                "local_now": REPLIED_AT,
             },
             self.analyzer.revisions[-1],
         )
@@ -672,7 +993,7 @@ class HandlePhotoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([], self.analyzer.calls)
         self.assertEqual([], self.entries(7))
         self.assertEqual(
-            ("Choose a text command from the keyboard.", MAIN_KEYBOARD),
+            ("Здесь нужен текст. Выберите действие на клавиатуре.", MAIN_KEYBOARD),
             update.effective_message.replies[-1],
         )
 
@@ -680,7 +1001,7 @@ class HandlePhotoTests(unittest.IsolatedAsyncioTestCase):
         self.analyzer.result = PhotoAnalysis((), 81.4, "")
         update, proposal = await self.propose()
 
-        self.assertIn("Вес на весах: 81.4 кг", proposal.text)
+        self.assertIn("Вес на весах: 81,4 кг", proposal.text)
         self.assertIsNone(self.database.latest_weight(ADMIN_USER_ID))
         save = tap(f"photo:save:{update.effective_message.message_id}", proposal)
         await handle_photo_callback(save, self.context)
@@ -689,7 +1010,7 @@ class HandlePhotoTests(unittest.IsolatedAsyncioTestCase):
         record = self.database.latest_weight(ADMIN_USER_ID)
         self.assertEqual(81.4, record.weight_kg)
         summary, markup = save.callback_query.edits[-1]
-        self.assertIn("Вес записан: 81.4 кг", summary)
+        self.assertIn("Вес записан: 81,4 кг", summary)
         self.assertIn(f"photo:unweigh:{record.weight_id}", keyboard_callbacks(markup))
 
     async def test_analysis_failure_is_reported_from_the_background_task(
@@ -1040,8 +1361,8 @@ class HandlePhotoTests(unittest.IsolatedAsyncioTestCase):
 
 MEAL = "съел борщ и два куска хлеба"
 TEXT_HINT = (
-    "Choose an option from the keyboard, or log a food in one message, "
-    "for example: oatmeal 370 60."
+    "Выберите действие на клавиатуре или запишите еду одним сообщением, "
+    "например: овсянка 370 60."
 )
 
 
@@ -1155,6 +1476,7 @@ class HandleDescriptionTests(unittest.IsolatedAsyncioTestCase):
                 "owner_foods": (),
                 "previous": old_analysis,
                 "corrections": ("хлеба не было",),
+                "local_now": datetime(2026, 10, 17, 15, 0, tzinfo=MOSCOW),
             },
             self.analyzer.revisions[-1],
         )
@@ -1215,11 +1537,11 @@ class HandleDescriptionTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(text=text):
                 await self.assert_not_sent(described(text), (TEXT_HINT, MAIN_KEYBOARD))
         await self.assert_not_sent(
-            described("Main menu"), ("Select an option:", MAIN_KEYBOARD)
+            described("Main menu"), ("Выберите действие:", MAIN_KEYBOARD)
         )
         command = described("/борщ")
         await unknown_command(command, self.context)
-        self.assertIn("Unknown command", command.effective_message.replies[-1][0])
+        self.assertIn("Неизвестная команда", command.effective_message.replies[-1][0])
 
         # Inside an input session the text is that session's answer.
         await handle_text(described("Add food"), self.context)
@@ -1227,7 +1549,7 @@ class HandleDescriptionTests(unittest.IsolatedAsyncioTestCase):
         await handle_text(name, self.context)
         await self.settle()
         self.assertEqual([], self.analyzer.calls)
-        self.assertIn("calories", name.effective_message.replies[-1][0])
+        self.assertIn("калории", name.effective_message.replies[-1][0])
         session = self.database.get_session(ADMIN_USER_ID, 10)
         self.assertEqual("борщ со сметаной", session.draft_name)
 
@@ -1649,9 +1971,35 @@ class ParseSourcesTests(unittest.TestCase):
         long = parse_analysis(model_record(question="а" * 5000)).question
         self.assertLessEqual(len(long), 300)
 
+    def test_meal_time_is_validated(self) -> None:
+        now = datetime(2026, 10, 17, 20, 5, 30, tzinfo=MOSCOW)
+        cases = {
+            "2026-10-17T09:00": "2026-10-17T09:00",
+            " 2026-10-17T20:05 ": "2026-10-17T20:05",
+            "2025-10-18T09:00": "2025-10-18T09:00",
+            "2026-10-17T20:06": None,
+            "2025-10-10T09:00": None,
+            "2026-02-30T09:00": None,
+            "0001-01-01T00:00": None,
+            "2026-10-17": None,
+            "09:00": None,
+            "вчера": None,
+            "": None,
+            None: None,
+            900: None,
+        }
+        for value, expected in cases.items():
+            with self.subTest(value=value):
+                self.assertEqual(expected, parse_eaten_at(value, now))
+        # Without his local time nothing can be checked.
+        self.assertIsNone(parse_eaten_at("2026-10-17T09:00", None))
+        # 02:30 did not exist in Berlin on the day the clocks went forward.
+        berlin = datetime(2026, 3, 29, 12, 0, tzinfo=ZoneInfo("Europe/Berlin"))
+        self.assertEqual("2026-03-29T03:30", parse_eaten_at("2026-03-29T02:30", berlin))
+
     def test_web_search_version_follows_the_model(self) -> None:
         cases = {
-            "claude-haiku-5-5": "web_search_20250305",
+            "claude-haiku-5-5": "web_search_20260209",
             "claude-haiku-4-5": "web_search_20250305",
             "claude-opus-4-5": "web_search_20250305",
             "some-future-model": "web_search_20250305",
@@ -1753,7 +2101,7 @@ class AnalyzerRequestTests(unittest.IsolatedAsyncioTestCase):
 
         content = messages.calls[0]["messages"][0]["content"]
         self.assertEqual(
-            ["text", "text", "image", "text", "image", "text"],
+            ["text", "text", "image", "text", "image", "text", "text"],
             [block["type"] for block in content],
         )
         foods = content[0]["text"]
@@ -1793,7 +2141,7 @@ class AnalyzerRequestTests(unittest.IsolatedAsyncioTestCase):
 
         kwargs = messages.calls[0]
         content = kwargs["messages"][0]["content"]
-        self.assertEqual(["text", "text"], [block["type"] for block in content])
+        self.assertEqual(["text"] * 3, [block["type"] for block in content])
         self.assertIn("1. Творог 5%: per 100 g: 121 kcal", content[0]["text"])
         self.assertEqual(
             "No photos. The owner's message: кофе с молоком и круассан",
@@ -1814,7 +2162,7 @@ class AnalyzerRequestTests(unittest.IsolatedAsyncioTestCase):
             corrections=("круассан с шоколадом",),
         )
         content = messages.calls[1]["messages"][0]["content"]
-        self.assertEqual(["text", "text"], [block["type"] for block in content])
+        self.assertEqual(["text"] * 3, [block["type"] for block in content])
         self.assertTrue(content[1]["text"].startswith("Your previous answer:\n"))
         self.assertIn("- круассан с шоколадом", content[1]["text"])
         self.assertNotIn("photo", content[1]["text"])
@@ -1875,6 +2223,29 @@ class ProposalTextTests(unittest.TestCase):
         self.assertLessEqual(len(alert), MAX_ALERT_CHARS)
         self.assertTrue(alert.startswith("Не указан вес: «Х"))
         self.assertTrue(alert.endswith("или попросите убрать продукт."))
+
+    def test_meal_time_is_shown_only_when_it_is_not_the_message_time(self) -> None:
+        sent = int(datetime(2026, 1, 1, 12, 0, 40, tzinfo=MOSCOW).timestamp())
+        proposal = PhotoProposal(
+            1,
+            ADMIN_USER_ID,
+            1,
+            (),
+            "чай",
+            sent - 40,
+            PhotoAnalysis((), 81.0, ""),
+            sent_at_utc=sent,
+            timezone_name="Europe/Moscow",
+        )
+        self.assertEqual("", proposal.meal_time(sent))
+        self.assertNotIn("Время", proposal_text(proposal.analysis))
+        for hours, expected in (
+            (3, "сегодня, 09:00"),
+            (24, "вчера, 31 декабря 2025, 12:00"),
+            (72, "29 декабря 2025, 12:00"),
+        ):
+            proposal.eaten_at_utc = sent - 40 - hours * 3600
+            self.assertEqual(expected, proposal.meal_time(sent))
 
 
 class ProposalStoreTests(unittest.TestCase):

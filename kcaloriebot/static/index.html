@@ -2,11 +2,22 @@
 <html lang="ru">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="color-scheme" content="light dark">
   <title>KCalorie · Дневник питания</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/core.js" defer></script>
+  <script src="/static/sheets.js" defer></script>
+  <script src="/static/charts.js" defer></script>
+  <script src="/static/diary.js" defer></script>
+  <script src="/static/food.js" defer></script>
+  <script src="/static/recipes.js" defer></script>
+  <script src="/static/stats.js" defer></script>
+  <script src="/static/weights.js" defer></script>
+  <script src="/static/scan.js" defer></script>
+  <script src="/static/photo.js" defer></script>
+  <script src="/static/settings.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
 <body>
@@ -21,56 +32,155 @@
     <form id="timezone-form"><label>Часовой пояс<input name="timezone" required placeholder="Europe/Moscow" maxlength="100"></label><button class="primary wide">Продолжить</button></form>
   </section>
   <div id="app" hidden>
-    <div id="drafts" class="card" hidden></div>
-    <section class="card calendar">
-      <nav class="day-nav" aria-label="Выбор дня">
-        <button id="previous" class="step" aria-label="Предыдущий день">‹</button>
-        <div class="day-pick"><span id="day-label">—</span><label><span class="sr-only">Дата дневника</span><input id="day" type="date"></label></div>
-        <button id="next" class="step" aria-label="Следующий день">›</button>
-      </nav>
-      <div id="week" class="week" hidden></div>
+    <section id="diary-view">
+      <h1 class="sr-only">Дневник</h1>
+      <div id="analysis-card" class="card" hidden></div>
+      <div id="drafts" class="card" hidden></div>
+      <section class="card calendar">
+        <nav class="day-nav" aria-label="Выбор дня">
+          <button id="previous" class="step" aria-label="Предыдущий день">‹</button>
+          <div class="day-pick"><span id="day-label">—</span><label><span class="sr-only">Дата дневника</span><input id="day" type="date"></label></div>
+          <button id="next" class="step" aria-label="Следующий день">›</button>
+        </nav>
+        <button id="today-button" class="text-button today" hidden>К сегодняшнему дню</button>
+        <div id="week" class="week" hidden></div>
+      </section>
+      <section id="summary" class="card summary">
+        <div class="row"><span class="eyebrow" id="energy-label">Энергия за день</span><button id="goal-button" class="text-button">Цель</button></div>
+        <div class="energy"><strong id="calories">0</strong><span>ккал</span></div>
+        <div id="track" class="track" role="progressbar" aria-label="Прогресс дневной цели" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="fill" class="track-fill"></div><span id="over-mark" class="track-over" hidden></span></div>
+        <p id="budget" class="muted small"></p>
+        <div id="macros" class="macros"><div><span class="macro-name"><span class="dot protein"></span>Белки</span><strong id="protein">—</strong><small id="protein-goal" hidden></small><i class="macro-bar" hidden><b class="protein"></b></i></div><div><span class="macro-name"><span class="dot fat"></span>Жиры</span><strong id="fat">—</strong><small id="fat-goal" hidden></small><i class="macro-bar" hidden><b class="fat"></b></i></div><div><span class="macro-name"><span class="dot carbs"></span>Углеводы</span><strong id="carbs">—</strong><small id="carbs-goal" hidden></small><i class="macro-bar" hidden><b class="carbs"></b></i></div></div>
+        <div id="macro-split" class="macro-split" aria-hidden="true" hidden><i class="protein"></i><i class="fat"></i><i class="carbs"></i></div>
+        <p id="partial" class="muted small" hidden>Значения со знаком ≈ неполные: БЖУ указаны не для всех записей.</p>
+      </section>
+      <section><div class="row section-title"><h2>Приёмы пищи</h2><span id="count" class="muted small"></span></div><div id="entries"></div><button id="more" class="wide" hidden>Показать ещё</button></section>
     </section>
-    <section id="summary" class="card summary">
-      <div class="row"><span class="eyebrow" id="energy-label">ЭНЕРГИЯ ЗА ДЕНЬ</span><button id="goal-button" class="text-button">Цель</button></div>
-      <div class="energy"><strong id="calories">0</strong><span>ккал</span></div>
-      <div id="track" class="track" role="progressbar" aria-label="Прогресс дневной цели" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="fill" class="track-fill"></div><span id="over-mark" class="track-over" hidden></span></div>
-      <p id="budget" class="muted small"></p>
-      <div class="macros"><div><span class="dot protein"></span>Белки<strong id="protein">—</strong></div><div><span class="dot fat"></span>Жиры<strong id="fat">—</strong></div><div><span class="dot carbs"></span>Углеводы<strong id="carbs">—</strong></div></div>
-      <div id="macro-split" class="macro-split" aria-hidden="true" hidden><i class="protein"></i><i class="fat"></i><i class="carbs"></i></div>
-      <p id="partial" class="muted small" hidden>Значения со знаком ≈ неполные: БЖУ указаны не для всех записей.</p>
+    <section id="stats-view" hidden>
+      <h1>Статистика</h1>
+      <div class="segmented" role="group" aria-label="Период статистики"><button type="button" data-stats-period="week">7 дней</button><button type="button" data-stats-period="month">Месяц</button></div>
+      <nav class="day-nav period-nav" aria-label="Выбор периода"><button id="stats-previous" class="step" aria-label="Предыдущий период">‹</button><span id="stats-range" aria-live="polite"></span><button id="stats-next" class="step" aria-label="Следующий период">›</button></nav>
+      <p id="stats-status" class="muted" role="status"></p>
+      <div id="stats-content"></div>
     </section>
-    <button id="add-button" class="primary wide add"><span class="plus">+</span>Добавить еду</button>
-    <div class="quick-row">
-      <button id="recipes-button" class="quick"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11h16v3a6 6 0 0 1-6 6h-4a6 6 0 0 1-6-6z"/><path d="M2 11h20M9 7c0-1.5 1-1.5 1-3M14 7c0-1.5 1-1.5 1-3"/></svg>Сложное блюдо</button>
-      <button id="search-button" class="quick" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>Поиск продуктов</button>
-    </div>
-    <div class="chips"><button id="favorites-button">Избранное</button><button id="recent-button">Недавнее</button><button id="stats-button">Статистика</button><button id="weights-button">Вес</button></div>
-    <section><div class="row section-title"><h2>Приёмы пищи</h2><span id="count" class="muted small"></span></div><div id="entries"></div><button id="more" class="wide" hidden>Показать ещё</button></section>
-    <footer><button id="today-button" class="text-button">К сегодняшнему дню</button><span id="zone" class="small muted"></span></footer>
+    <section id="weights-view" hidden>
+      <h1>Вес</h1>
+      <section class="card weight-now"><div id="weights-summary"></div><button id="weight-add" class="primary wide" type="button">Записать вес</button></section>
+      <div class="segmented" role="group" aria-label="Период графика веса"><button type="button" data-weight-period="30">30 дней</button><button type="button" data-weight-period="90">90 дней</button><button type="button" data-weight-period="365">Год</button></div>
+      <p id="weight-status" class="muted" role="status"></p>
+      <div id="weight-chart"></div>
+      <h2 class="list-title">Измерения</h2>
+      <div id="weight-list" class="card list"></div><button id="weights-more" class="wide" hidden>Показать ещё</button>
+    </section>
+    <section id="more-view" hidden>
+      <h1>Ещё</h1>
+      <div class="card list">
+        <button id="goals-item" class="item" type="button"><span>Дневная цель</span><small id="goals-value"></small></button>
+        <button id="plan-item" class="item" type="button"><span>Рассчитать цель</span><small>по росту, весу и активности</small></button>
+      </div>
+      <div class="card list">
+        <button id="favorites-button" class="item" type="button"><span>Избранное</span><small>изменить или удалить</small></button>
+        <button id="recipes-button" class="item" type="button"><span>Блюда</span><small>рецепты из ингредиентов</small></button>
+      </div>
+      <p id="settings-status" class="muted" role="status"></p>
+      <div id="settings-list" class="card list" hidden>
+        <button id="timezone-item" class="item" type="button"><span>Часовой пояс</span><small id="timezone-value"></small></button>
+        <button id="reminder-item" class="item" type="button"><span>Напоминание</span><small id="reminder-value"></small></button>
+        <label class="item switch"><span>Сводка за неделю<small>бот пришлёт итоги в чат</small></span><input id="weekly-summary" type="checkbox" role="switch"></label>
+      </div>
+      <div class="card list"><button id="export-item" class="item" type="button"><span>Выгрузить данные</span><small>CSV в чат с ботом</small></button></div>
+    </section>
   </div>
 </main>
+<nav id="tabs" class="tabs" aria-label="Разделы" hidden>
+  <button type="button" data-view="diary"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h11a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3z"/><path d="M9 9h6M9 13h6"/></svg><span>Дневник</span></button>
+  <button type="button" data-view="stats"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20v-7M12 20V5M19 20v-10"/></svg><span>Статистика</span></button>
+  <button type="button" id="add-button" class="tab-add"><span class="plus" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></span><span>Добавить</span></button>
+  <button type="button" data-view="weights"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="4"/><path d="M8 10a5.5 5.5 0 0 1 8 0l-2.6 2.2h-2.8z"/></svg><span>Вес</span></button>
+  <button type="button" data-view="more"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M5 12h14M5 17h14"/></svg><span>Ещё</span></button>
+</nav>
+
+<dialog id="add-dialog" class="tall"><div class="row"><h2 id="add-title">Добавить еду</h2><button type="button" class="close" aria-label="Закрыть">×</button></div>
+  <label class="search-field"><span class="sr-only">Поиск еды</span><input id="add-search" type="search" enterkeyhint="search" placeholder="Недавнее, избранное, блюда" maxlength="200" autocomplete="off"></label>
+  <div class="ways">
+    <button id="add-manual" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13 7 4 4"/></svg><span>Вручную</span></button>
+    <button id="add-recipe" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11h16v3a6 6 0 0 1-6 6h-4a6 6 0 0 1-6-6z"/><path d="M2 11h20M9 7c0-1.5 1-1.5 1-3M14 7c0-1.5 1-1.5 1-3"/></svg><span>Блюдо</span></button>
+    <button id="add-barcode" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8V5h3M20 8V5h-3M4 16v3h3M20 16v3h-3M8 9v6M11 9v6M14 9v6M16.5 9v6"/></svg><span>Штрихкод</span></button>
+    <button id="add-photo" type="button" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h3.5L9 5.5h6L16.5 8H20v11H4z"/><circle cx="12" cy="13" r="3.2"/></svg><span>Фото, текст</span></button>
+  </div>
+  <h3 id="foods-title">Недавнее</h3>
+  <p id="foods-status" class="muted small" role="status"></p>
+  <div id="foods"></div>
+  <section id="off" hidden>
+    <button id="off-search" type="button" class="wide"></button>
+    <p id="off-status" class="muted small" role="status"></p>
+    <div id="products"></div>
+    <button id="products-more" type="button" class="wide" hidden>Показать ещё</button>
+    <p id="off-note" class="muted small attribution" hidden>Данные Open Food Facts (лицензия ODbL). Их вносят пользователи — сверяйте значения с упаковкой.</p>
+  </section>
+</dialog>
+
 <dialog id="food-dialog"><form id="food-form">
-  <div class="row"><h2 id="food-title">Добавить еду</h2><button type="button" class="close" aria-label="Закрыть">×</button></div>
-  <label>Дата и время<input name="eaten_at" type="datetime-local" required></label>
-  <p class="muted small" id="food-timezone"></p>
-  <label>Название<input name="name" placeholder="Например, овсянка" required maxlength="200" autocomplete="off" aria-describedby="food-name-help"></label>
-  <p class="muted small" id="food-name-help">Начните вводить название — предложим еду из избранного.</p>
+  <div class="row"><h2 id="food-title">Новая запись</h2><button type="button" class="close" aria-label="Закрыть">×</button></div>
+  <p id="food-hint" class="hint" role="status" hidden></p>
+  <label>Название<input name="name" placeholder="Например, овсянка" required maxlength="200" autocomplete="off"></label>
   <section id="food-suggestions" aria-label="Подсказки из избранного" hidden>
     <p id="food-suggestions-status" class="muted small" role="status"></p>
     <div id="food-suggestions-list"></div>
   </section>
-  <label>Значения указаны<select name="unit"><option value="100g">На 100 г</option><option value="serving">На одну порцию</option></select></label>
-  <div class="field-pair"><label>Килокалории<input name="calories" type="number" inputmode="decimal" min="0" max="10000" step="any" required></label><label><span id="amount-label">Съедено, г</span><input name="grams" type="number" inputmode="decimal" min="0.001" max="100000" step="any" value="100" required></label></div>
-  <p class="muted small">БЖУ в выбранной единице · можно оставить пустыми</p>
-  <div class="field-triple"><label>Белки<input name="protein" type="number" inputmode="decimal" min="0" max="100" step="any"></label><label>Жиры<input name="fat" type="number" inputmode="decimal" min="0" max="100" step="any"></label><label>Углеводы<input name="carbs" type="number" inputmode="decimal" min="0" max="100" step="any"></label></div>
+  <div class="amount-row"><label><span id="amount-label">Съедено, г</span><input name="grams" type="number" inputmode="decimal" min="0.001" max="100000" step="any" value="100" required></label><label>Считать в<select name="unit"><option value="100g">граммах</option><option value="serving">порциях</option></select></label></div>
+  <output id="food-total" class="total" for="grams calories" aria-live="polite"></output>
+  <label id="serving-weight" hidden>Вес одной порции, г<input name="serving_grams" type="number" inputmode="decimal" min="0.001" max="100000" step="any" placeholder="Можно не указывать"></label>
+  <p id="food-unit-note" class="hint" role="status" hidden></p>
+  <fieldset class="values"><legend id="values-legend">На 100 г</legend>
+    <label>Калории, ккал<input name="calories" type="number" inputmode="decimal" min="0" max="10000" step="any" required></label>
+    <div class="field-triple"><label>Белки<input name="protein" type="number" inputmode="decimal" min="0" max="100" step="any"></label><label>Жиры<input name="fat" type="number" inputmode="decimal" min="0" max="100" step="any"></label><label>Углеводы<input name="carbs" type="number" inputmode="decimal" min="0" max="100" step="any"></label></div>
+    <p class="muted small">БЖУ можно не указывать.</p>
+  </fieldset>
+  <div class="when"><button type="button" class="when-toggle text-button"></button><label class="when-field" hidden>Дата и время<input name="eaten_at" type="datetime-local" required aria-describedby="food-timezone"></label><p class="when-zone muted small" id="food-timezone" hidden></p></div>
   <p class="form-error" role="alert"></p><button class="primary wide" id="food-save">Добавить в дневник</button>
 </form></dialog>
-<dialog id="goal-dialog"><form id="goal-form"><div class="row"><h2>Дневная цель</h2><button type="button" class="close" aria-label="Закрыть">×</button></div><label>Килокалории<input name="goal" type="number" inputmode="decimal" min="1" max="50000" step="any"></label><p class="muted small">БЖУ в граммах за день · можно оставить пустыми</p><div class="field-triple"><label>Белки<input name="protein_goal" type="number" inputmode="decimal" min="1" max="2000" step="any"></label><label>Жиры<input name="fat_goal" type="number" inputmode="decimal" min="1" max="2000" step="any"></label><label>Углеводы<input name="carbs_goal" type="number" inputmode="decimal" min="1" max="2000" step="any"></label></div><p class="muted small">Оставьте поле пустым, чтобы убрать цель.</p><p class="form-error" role="alert"></p><button class="primary wide">Сохранить</button></form></dialog>
-<dialog id="favorites-dialog"><div class="row"><h2>Избранное</h2><button type="button" class="close" aria-label="Закрыть">×</button></div><label>Поиск<input id="favorite-search" type="search" placeholder="Название продукта" maxlength="200" autocomplete="off"></label><p id="favorite-status" class="muted small" role="status"></p><div id="favorites"></div><button id="favorites-more" class="wide" hidden>Показать ещё</button><form id="favorite-form" hidden><label>Дата и время<input name="eaten_at" type="datetime-local" required></label><label id="favorite-amount-label">Количество<input name="amount" type="number" inputmode="decimal" min="0.001" step="any" required></label><p class="form-error" role="alert"></p><button class="primary wide">Добавить в дневник</button></form></dialog>
-<dialog id="recent-dialog"><div class="row"><h2>Недавняя еда</h2><button type="button" class="close" aria-label="Закрыть">×</button></div><p class="muted small">Выберите еду, проверьте количество и дату.</p><div id="recent-list"></div></dialog>
-<dialog id="search-dialog"><div class="row"><h2>Поиск продуктов</h2><button type="button" class="close" aria-label="Закрыть">×</button></div><div class="search-row"><label>Название или бренд<input id="product-search" type="search" enterkeyhint="search" placeholder="Например, гречка Мистраль" maxlength="200" autocomplete="off"></label><button id="product-search-go" type="button" class="primary">Найти</button></div><p id="product-status" class="muted small" role="status"></p><div id="products"></div><button id="products-more" class="wide" hidden>Показать ещё</button><p class="muted small attribution">Данные Open Food Facts (лицензия ODbL). Их вносят пользователи — сверяйте значения с упаковкой.</p></dialog>
+
+<dialog id="menu-dialog"><div class="row"><h2 id="menu-title"></h2><button type="button" class="close" aria-label="Закрыть">×</button></div><p id="menu-note" class="muted small"></p><div id="menu-items" class="menu"></div></dialog>
+
+<dialog id="copy-dialog"><form id="copy-form"><div class="row"><h2>Повторить в другой день</h2><button type="button" class="close" aria-label="Закрыть">×</button></div><p id="copy-note" class="muted"></p><label>День<input name="day" type="date" required></label><p class="muted small">Время каждой записи останется прежним.</p><p class="form-error" role="alert"></p><button class="primary wide">Повторить</button></form></dialog>
+
+<dialog id="goal-dialog"><form id="goal-form"><div class="row"><h2>Дневная цель</h2><button type="button" class="close" aria-label="Закрыть">×</button></div><label>Калории, ккал<input name="goal" type="number" inputmode="decimal" min="1" max="50000" step="any"></label><div class="field-triple"><label>Белки, г<input name="protein_goal" type="number" inputmode="decimal" min="1" max="2000" step="any"></label><label>Жиры, г<input name="fat_goal" type="number" inputmode="decimal" min="1" max="2000" step="any"></label><label>Углеводы, г<input name="carbs_goal" type="number" inputmode="decimal" min="1" max="2000" step="any"></label></div><p class="muted small">Оставьте поле пустым, чтобы убрать цель.</p><button id="goal-plan" type="button" class="wide">Рассчитать по росту, весу и активности</button><p class="form-error" role="alert"></p><button class="primary wide">Сохранить</button></form></dialog>
+
+<dialog id="plan-dialog"><div class="row"><h2>Расчёт цели</h2><button type="button" class="close" aria-label="Закрыть">×</button></div>
+  <p id="plan-status" class="muted" role="status"></p>
+  <form id="plan-form" hidden>
+    <fieldset class="choice"><legend>Пол</legend><label><input type="radio" name="sex" value="female" required><span>Женский</span></label><label><input type="radio" name="sex" value="male"><span>Мужской</span></label></fieldset>
+    <div class="field-pair"><label>Год рождения<input name="birth_year" type="number" inputmode="numeric" min="1900" max="2100" step="1" required placeholder="1990"></label><label>Рост, см<input name="height_cm" type="number" inputmode="decimal" min="100" max="250" step="any" required placeholder="170"></label></div>
+    <label>Активность<select name="activity" required><option value="sedentary">Сидячая: почти без движения</option><option value="light">Лёгкая: прогулки, 1–2 тренировки</option><option value="moderate">Средняя: 3–5 тренировок в неделю</option><option value="high">Высокая: тренировки почти каждый день</option><option value="very_high">Очень высокая: физическая работа</option></select></label>
+    <fieldset class="choice"><legend>Чего хотите</legend><label><input type="radio" name="target" value="lose" required><span>Похудеть</span></label><label><input type="radio" name="target" value="keep"><span>Держать вес</span></label><label><input type="radio" name="target" value="gain"><span>Набрать</span></label></fieldset>
+    <label id="plan-rate">Темп<select name="rate_kg_week"><option value="0.25">0,25 кг в неделю — мягко</option><option value="0.5">0,5 кг в неделю</option><option value="0.75">0,75 кг в неделю</option><option value="1">1 кг в неделю — быстро</option></select></label>
+    <p id="plan-weight" class="muted small"></p>
+    <button id="plan-add-weight" type="button" class="wide" hidden>Записать вес</button>
+    <p class="form-error" role="alert"></p><button class="primary wide">Рассчитать</button>
+    <button id="plan-forget" type="button" class="text-button danger wide" hidden>Удалить данные о теле</button>
+  </form>
+  <form id="plan-apply" hidden>
+    <div id="plan-result"></div>
+    <p class="form-error" role="alert"></p><button class="primary wide">Применить</button>
+    <button id="plan-edit" type="button" class="text-button wide">Изменить данные</button>
+  </form>
+</dialog>
+
+<dialog id="favorites-dialog" class="tall"><div class="row"><h2>Избранное</h2><button type="button" class="close" aria-label="Закрыть">×</button></div><label class="search-field"><span class="sr-only">Поиск в избранном</span><input id="favorite-search" type="search" placeholder="Название продукта" maxlength="200" autocomplete="off"></label><p id="favorite-status" class="muted small" role="status"></p><div id="favorites"></div><button id="favorites-more" class="wide" type="button" hidden>Показать ещё</button></dialog>
+
+<dialog id="favorite-dialog"><form id="favorite-edit-form"><div class="row"><h2>Избранное</h2><button type="button" class="close" aria-label="Закрыть">×</button></div>
+  <label>Название<input name="name" required maxlength="200" autocomplete="off"></label>
+  <label>Значения указаны<select name="unit"><option value="100g">на 100 г</option><option value="serving">на одну порцию</option></select></label>
+  <label class="serving-weight" hidden>Вес одной порции, г<input name="serving_grams" type="number" inputmode="decimal" min="0.001" max="100000" step="any" placeholder="Можно не указывать"></label>
+  <p class="hint unit-note" role="status" hidden></p>
+  <label>Калории, ккал<input name="calories" type="number" inputmode="decimal" min="0" max="10000" step="any" required></label><div class="field-triple"><label>Белки<input name="protein" type="number" inputmode="decimal" min="0" max="100" step="any"></label><label>Жиры<input name="fat" type="number" inputmode="decimal" min="0" max="100" step="any"></label><label>Углеводы<input name="carbs" type="number" inputmode="decimal" min="0" max="100" step="any"></label></div>
+  <p class="form-error" role="alert"></p><button class="primary wide">Сохранить</button>
+  <button id="favorite-delete" type="button" class="text-button danger wide">Удалить из избранного</button>
+</form></dialog>
+
 <dialog id="recipes-dialog"><div class="row"><h2>Сложные блюда</h2><button type="button" class="close" aria-label="Закрыть">×</button></div>
-  <p class="muted small">Соберите блюдо из ингредиентов — посчитаем КБЖУ на 100 г готового блюда и запишем порцию по весу. Блюдо попадёт и в избранное, так что порцию можно записать и в чате с ботом.</p>
+  <p class="muted small">Соберите блюдо из ингредиентов — посчитаем КБЖУ на 100 г и запишем порцию по весу. Готовое блюдо находится и в поиске, и в чате с ботом.</p>
   <button id="recipe-new" type="button" class="primary wide add"><span class="plus">+</span>Новое блюдо</button>
   <label id="recipe-filter-label" hidden>Поиск<input id="recipe-filter" type="search" placeholder="Название блюда" maxlength="200" autocomplete="off"></label>
   <p id="recipes-status" class="muted small" role="status"></p>
@@ -87,7 +197,7 @@
   </section>
   <section class="recipe-result" aria-label="Готовое блюдо">
     <div class="dish-card">
-      <span class="eyebrow">НА 100 Г ГОТОВОГО БЛЮДА</span>
+      <span class="eyebrow">На 100 г готового блюда</span>
       <div class="energy dish-energy"><strong id="dish-kcal">0</strong><span>ккал</span></div>
       <div class="dish-macros"><span><span class="dot protein"></span>Б <b id="dish-protein">—</b></span><span><span class="dot fat"></span>Ж <b id="dish-fat">—</b></span><span><span class="dot carbs"></span>У <b id="dish-carbs">—</b></span></div>
       <p id="dish-note" class="muted small" hidden></p>
@@ -111,8 +221,57 @@
   <div class="ing-values"><label><span>ккал</span><input data-field="calories" type="number" inputmode="decimal" min="0" max="10000" step="any"></label><label><span>белки</span><input data-field="protein" type="number" inputmode="decimal" min="0" max="100" step="any"></label><label><span>жиры</span><input data-field="fat" type="number" inputmode="decimal" min="0" max="100" step="any"></label><label><span>углев.</span><input data-field="carbs" type="number" inputmode="decimal" min="0" max="100" step="any"></label></div>
   <p class="ing-total"></p>
 </fieldset></template>
-<dialog id="stats-dialog"><div class="row"><h2>Статистика питания</h2><button type="button" class="close" aria-label="Закрыть">×</button></div><label>Период<select id="stats-period"><option value="week">7 дней до выбранной даты</option><option value="month">Выбранный месяц</option></select></label><p id="stats-range" class="muted small"></p><div id="stats-content" aria-live="polite"></div></dialog>
-<dialog id="weights-dialog"><div class="row"><h2>Журнал веса</h2><button type="button" class="close" aria-label="Закрыть">×</button></div><p id="weights-summary" class="muted small"></p><form id="weight-form"><label>Дата и время<input name="measured_at" type="datetime-local" required></label><label>Вес, кг<input name="weight_kg" type="number" inputmode="decimal" min="1" max="500" step="any" required></label><p class="form-error" role="alert"></p><div class="actions"><button id="weight-save" class="primary">Записать вес</button><button id="weight-cancel" type="button" hidden>Отмена</button></div></form><h2>Последние 30 дней</h2><p class="small muted">Среднее измерений за день. Дни без измерений пропущены.</p><div id="weight-chart"></div><h2>Измерения</h2><p id="weight-status" class="muted small" role="status"></p><div id="weight-list"></div><button id="weights-more" class="wide" hidden>Показать ещё</button></dialog>
+
+<dialog id="scan-dialog"><form id="scan-form"><div class="row"><h2>Штрихкод</h2><button type="button" class="close" aria-label="Закрыть">×</button></div>
+  <div id="scan-camera" class="camera" hidden><video id="scan-video" playsinline muted autoplay aria-label="Изображение с камеры"></video><span class="camera-frame" aria-hidden="true"></span></div>
+  <p id="scan-status" class="muted" role="status"></p>
+  <label class="file-button"><input id="scan-photo" type="file" accept="image/*"><span>Найти штрихкод на фото</span></label>
+  <label>Цифры под штрихкодом<input name="barcode" inputmode="numeric" autocomplete="off" required pattern="[0-9 ]{8,20}" maxlength="20" placeholder="4600000000000" title="От 8 до 14 цифр"></label>
+  <p class="form-error" role="alert"></p><button class="primary wide">Найти товар</button>
+</form></dialog>
+
+<dialog id="photo-dialog"><div class="row"><h2 id="photo-title">Фото или описание</h2><button type="button" class="close" aria-label="Закрыть">×</button></div>
+  <form id="photo-form">
+    <div id="photo-list" class="thumbs"></div>
+    <div class="field-pair file-pair"><label class="file-button"><input id="photo-camera" type="file" accept="image/*" capture="environment"><span>Снять</span></label><label class="file-button"><input id="photo-gallery" type="file" accept="image/*" multiple><span>Выбрать фото</span></label></div>
+    <label>Описание<textarea name="text" rows="3" maxlength="500" placeholder="Например: гречка 200 г и котлета, вчера вечером"></textarea></label>
+    <p class="muted small">Фото и текст отправим в Claude (компания Anthropic), чтобы распознать еду. В дневник ничего не попадёт, пока вы не проверите результат.</p>
+    <p class="form-error" role="alert"></p><button class="primary wide">Распознать</button>
+  </form>
+  <section id="photo-wait" hidden>
+    <div class="spinner" aria-hidden="true"></div>
+    <p id="photo-wait-text" role="status"></p>
+    <p class="muted small">Можно закрыть это окно или свернуть приложение: результат появится в дневнике и подождёт вас час.</p>
+    <button id="photo-cancel" type="button" class="wide">Отменить распознавание</button>
+  </section>
+  <section id="photo-failed" hidden>
+    <p id="photo-error" class="form-error" role="alert"></p>
+    <button id="photo-again" type="button" class="primary wide">Попробовать ещё раз</button>
+  </section>
+  <form id="photo-review" hidden>
+    <p id="photo-comment"></p>
+    <div id="guesses"></div>
+    <output id="guess-total" class="total" aria-live="polite"></output>
+    <div id="photo-weight" class="check" hidden><label><input name="save_weight" type="checkbox"><span>Записать вес, кг</span></label><input name="weight_kg" type="number" inputmode="decimal" min="1" max="500" step="any" aria-label="Вес, кг"></div>
+    <section class="question"><p id="photo-question" hidden></p><label><span id="photo-correct-label">Что поправить</span><textarea id="photo-correction" rows="2" maxlength="500" placeholder="Например: это была индейка, порция меньше"></textarea></label><button id="photo-correct" type="button" class="wide">Уточнить у Claude</button></section>
+    <div class="when"><button type="button" class="when-toggle text-button"></button><label class="when-field" hidden>Дата и время<input name="eaten_at" type="datetime-local" required aria-describedby="photo-timezone"></label><p class="when-zone muted small" id="photo-timezone" hidden></p></div>
+    <p class="form-error" role="alert"></p><button class="primary wide">Записать в дневник</button>
+    <button id="photo-discard" type="button" class="text-button danger wide">Не записывать</button>
+  </form>
+</dialog>
+<template id="guess-template"><fieldset class="guess">
+  <div class="ing-head"><input data-field="name" aria-label="Название" required maxlength="200" autocomplete="off"><button type="button" class="ing-remove">×</button></div>
+  <div class="guess-amount"><label class="ing-grams"><input data-field="amount" type="number" inputmode="decimal" min="0.001" max="100000" step="any" required><span class="unit" aria-hidden="true"></span></label><strong class="guess-kcal"></strong></div>
+  <p class="guess-need hint" hidden></p>
+  <p class="chips"></p>
+  <details><summary></summary><div class="ing-values"><label><span>ккал</span><input data-field="calories" type="number" inputmode="decimal" min="0" max="50000" step="any" required></label><label><span>белки</span><input data-field="protein" type="number" inputmode="decimal" min="0" max="10000" step="any"></label><label><span>жиры</span><input data-field="fat" type="number" inputmode="decimal" min="0" max="10000" step="any"></label><label><span>углев.</span><input data-field="carbs" type="number" inputmode="decimal" min="0" max="10000" step="any"></label></div></details>
+</fieldset></template>
+
+<dialog id="weight-dialog"><form id="weight-form"><div class="row"><h2 id="weight-title">Записать вес</h2><button type="button" class="close" aria-label="Закрыть">×</button></div><label>Вес, кг<input name="weight_kg" type="number" inputmode="decimal" min="1" max="500" step="any" required></label><div class="when"><button type="button" class="when-toggle text-button"></button><label class="when-field" hidden>Дата и время<input name="measured_at" type="datetime-local" required aria-describedby="weight-timezone"></label><p class="when-zone muted small" id="weight-timezone" hidden></p></div><p class="form-error" role="alert"></p><button id="weight-save" class="primary wide">Записать вес</button></form></dialog>
+
+<dialog id="timezone-dialog" class="tall"><div class="row"><h2>Часовой пояс</h2><button type="button" class="close" aria-label="Закрыть">×</button></div><p class="muted small">Дни дневника пересчитаются по новому поясу: записи около полуночи могут перейти в соседний день.</p><label class="search-field"><span class="sr-only">Поиск города</span><input id="timezone-search" type="search" placeholder="Город или пояс, например Moscow" maxlength="100" autocomplete="off"></label><p id="timezone-status" class="muted small" role="status"></p><div id="timezone-list" class="menu"></div></dialog>
+
+<dialog id="reminder-dialog"><form id="reminder-form"><div class="row"><h2>Напоминание</h2><button type="button" class="close" aria-label="Закрыть">×</button></div><p class="muted">Бот напишет в чат в это время, чтобы вы не забыли записать еду.</p><label>Время<input name="time" type="time" required></label><p class="form-error" role="alert"></p><button class="primary wide">Включить напоминание</button><button id="reminder-off" type="button" class="text-button danger wide" hidden>Выключить</button></form></dialog>
 <div id="toasts" aria-live="polite"></div>
 </body>
 </html>

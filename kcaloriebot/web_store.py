@@ -8,10 +8,12 @@ import math
 import re
 from dataclasses import asdict
 from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from .database import Database, name_filter
 from .domain import (
     MAX_CALORIES_PER_100G,
+    MAX_ENTRY_AGE_SECONDS,
     MAX_SERVING_GRAMS,
     FavoriteFood,
     FoodEntry,
@@ -36,8 +38,21 @@ from .domain import (
     scale_per_100,
     scale_per_serving,
 )
+from .goal_plan import (
+    ADAPTIVE_DAYS,
+    TREND_WARMUP_DAYS,
+    goal_plan,
+    weight_trend,
+)
 
 MAX_RECIPE_INGREDIENTS = 40
+MAX_BATCH_ITEMS = 30
+MAX_COPIED_ENTRIES = 100
+MAX_FOUND_FOODS = 30
+WEIGHT_PERIODS = (30, 90, 365)
+# How fast a food stops being "recent" in the food search: a use counts half as
+# much after this many days.
+FOOD_HALF_LIFE_DAYS = 14.0
 # Malformed requests are the client's error (HTTP 400); any other exception is
 # ours, so the web boundary logs it and answers 500.
 INVALID_INPUT = "Проверьте введённые данные и допустимые значения."
@@ -86,10 +101,31 @@ def weight_data(record) -> dict:
     return result
 
 
-def favorite_data(favorite: FavoriteFood) -> dict:
+def favorite_data(favorite: FavoriteFood, recipe_id: int | None = None) -> dict:
+    """``recipe_id`` names the recipe that publishes this favorite, if any."""
     result = asdict(favorite)
     result["version"] = hashlib.sha256(json_text(result).encode()).hexdigest()
+    result["recipe_id"] = recipe_id
     return result
+
+
+def has_russian(text: str) -> bool:
+    return any("А" <= char <= "я" for char in text)
+
+
+def copied_time(eaten_at_utc: int, day: date, zone: str, now: int) -> int:
+    """The same local time of day on another day, but never in the future."""
+    source = local_datetime(eaten_at_utc, zone)
+    if source.date() == day:
+        return min(eaten_at_utc, now)
+    # A time skipped by a clock change that day becomes the one just after it.
+    moment = datetime.combine(day, source.time().replace(fold=0), ZoneInfo(zone))
+    return min(int(moment.timestamp()), now)
+
+
+def food_key(name: str) -> str:
+    """Names compared as a person would: ignoring case and ё versus е."""
+    return name.casefold().replace("ё", "е")
 
 
 def recipe_data(recipe, ingredients) -> dict:
@@ -199,11 +235,20 @@ class WebStore(Database):
             values = (
                 asdict(known[cursor])
                 if cursor in known
-                else {"entry_count": 0, "calories": None}
+                else {
+                    "entry_count": 0,
+                    **dict.fromkeys(("calories", "protein", "fat", "carbs")),
+                }
             )
             days.append({**values, "day": cursor.isoformat()})
             cursor += timedelta(days=1)
         totals = asdict(self.stats(user_id, start, end))
+        # A macro that some entries lack is a lower bound, here as in totals,
+        # whose *_coverage fields say so.
+        averages = {
+            key: totals[key] / len(known) if known and totals[key] is not None else None
+            for key in ("calories", "protein", "fat", "carbs")
+        }
         return {
             "period": period,
             "start": start_day.isoformat(),
@@ -211,17 +256,22 @@ class WebStore(Database):
             "days": days,
             "totals": totals,
             "logged_days": len(known),
-            "average_logged_day": totals["calories"] / len(known) if known else None,
+            "average_logged_day": averages["calories"],
+            "averages": averages,
+            "goals": asdict(self.get_goals(user_id)),
         }
 
     def weight_snapshot(self, user_id, query):
         day, zone = self.selected_day(user_id, query)
         offset = int_param(query, "offset")
         self._validate_page(offset, 30)
+        period = int_param(query, "period", WEIGHT_PERIODS[0])
+        if period not in WEIGHT_PERIODS:
+            raise ValidationError("Выберите период: 30, 90 или 365 дней.")
         end = day_bounds(day, zone).end_utc
         week = day_bounds(day - timedelta(days=6), zone).start_utc
         previous = day_bounds(day - timedelta(days=13), zone).start_utc
-        chart_start = day_bounds(day - timedelta(days=29), zone).start_utc
+        chart_day = day - timedelta(days=period - 1)
         with self._connect() as connection:
             rows = connection.execute(
                 "SELECT * FROM weights WHERE user_id=? AND measured_at_utc < ? ORDER BY measured_at_utc DESC, weight_id DESC LIMIT 31 OFFSET ?",
@@ -231,16 +281,13 @@ class WebStore(Database):
                 "SELECT * FROM weights WHERE user_id=? AND measured_at_utc < ? ORDER BY measured_at_utc DESC, weight_id DESC LIMIT 1",
                 (user_id, end),
             ).fetchone()
-            chart = connection.execute(
-                "SELECT measured_at_utc, weight_kg FROM weights WHERE user_id=? AND measured_at_utc>=? AND measured_at_utc<? ORDER BY measured_at_utc",
-                (user_id, chart_start, end),
-            ).fetchall()
-        daily = {}
-        for row in chart:
-            key = local_date(row["measured_at_utc"], zone).isoformat()
-            daily.setdefault(key, []).append(row["weight_kg"])
+        # The trend starts before the chart, so its first days are smoothed too.
+        points = self.daily_weights(
+            user_id, chart_day - timedelta(days=TREND_WARMUP_DAYS), day, zone
+        )
         return {
             "day": day.isoformat(),
+            "period": period,
             "items": [weight_data(self._row_to_weight(row)) for row in rows[:30]],
             "offset": offset,
             "has_next": len(rows) > 30,
@@ -248,10 +295,209 @@ class WebStore(Database):
             "average": self.average_weight(user_id, week, end),
             "previous_average": self.average_weight(user_id, previous, week),
             "days": [
-                {"day": key, "weight_kg": sum(values) / len(values)}
-                for key, values in daily.items()
+                {"day": point.isoformat(), "weight_kg": weight, "trend": trend}
+                for (point, weight), trend in zip(points, weight_trend(points))
+                if point >= chart_day
             ],
         }
+
+    def daily_weights(
+        self, user_id: int, first: date, last: date, zone: str
+    ) -> list[tuple[date, float]]:
+        """The mean weight of each local day with a measurement, oldest first."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT measured_at_utc, weight_kg FROM weights WHERE user_id=? AND measured_at_utc>=? AND measured_at_utc<? ORDER BY measured_at_utc",
+                (
+                    user_id,
+                    day_bounds(first, zone).start_utc,
+                    day_bounds(last, zone).end_utc,
+                ),
+            ).fetchall()
+        daily = {}
+        for row in rows:
+            key = local_date(row["measured_at_utc"], zone)
+            daily.setdefault(key, []).append(row["weight_kg"])
+        return [(key, sum(values) / len(values)) for key, values in daily.items()]
+
+    def goal_plan(self, user_id: int) -> dict:
+        """The suggested daily goals; see kcaloriebot.goal_plan."""
+        today, zone = self.selected_day(user_id, {})
+        body = self.get_body_profile(user_id)
+        latest = self.latest_weight(user_id)
+        weight, age = None, 0
+        if latest is not None:
+            age = max(0, (today - local_date(latest.measured_at_utc, zone)).days)
+            week = day_bounds(today - timedelta(days=6), zone).start_utc
+            weight = (
+                self.average_weight(user_id, week, day_bounds(today, zone).end_utc)
+                or latest.weight_kg
+            )
+        first = today - timedelta(days=ADAPTIVE_DAYS)
+        days = self.daily_breakdown(
+            user_id,
+            day_bounds(first, zone).start_utc,
+            day_bounds(today, zone).start_utc,
+            zone,
+            limit=ADAPTIVE_DAYS,
+        )
+        return {
+            "body": None if body is None else asdict(body),
+            **goal_plan(
+                body,
+                weight,
+                [(item.day, item.calories) for item in days.items],
+                self.daily_weights(user_id, first, today, zone),
+                today,
+                age,
+            ),
+        }
+
+    def find_foods(self, user_id: int, query: str) -> dict:
+        """The user's own foods matching every word of ``query``, one per name.
+
+        A recipe wins over a favorite and that over a logged entry, since the
+        former are kept up to date on purpose; the amount is the one logged
+        last. Foods used often and lately come first.
+        """
+        now = self.now_epoch()
+        terms = food_key(query).split()
+
+        def matches(name: str) -> bool:
+            return all(term in food_key(name) for term in terms)
+
+        def use(epoch: int) -> float:
+            return 0.5 ** (max(0, now - epoch) / 86400 / FOOD_HALF_LIFE_DAYS)
+
+        scores: dict[str, float] = {}
+        latest: dict[str, int] = {}
+        with self._connect() as connection:
+            for row in connection.execute(
+                "SELECT entry_id, name, eaten_at_utc FROM food_entries WHERE user_id=? AND name IS NOT NULL",
+                (user_id,),
+            ):
+                key = row["name"].casefold()
+                scores[key] = scores.get(key, 0.0) + use(row["eaten_at_utc"])
+                latest[key] = max(latest.get(key, 0), row["entry_id"])
+            favorites = [
+                (self._row_to_favorite(row), row["updated_at_utc"])
+                for row in connection.execute(
+                    "SELECT * FROM favorite_foods WHERE user_id=? ORDER BY favorite_id DESC",
+                    (user_id,),
+                )
+            ]
+        found: dict[str, dict] = {}
+        for recipe in self.recipes(user_id)["items"]:
+            if matches(recipe["name"]):
+                values = recipe["per_100g"]
+                key = recipe["name"].casefold()
+                scores[key] = scores.get(key, 0.0) + use(recipe["updated_at_utc"])
+                found[key] = {
+                    "source": "recipe",
+                    "id": recipe["recipe_id"],
+                    "version": recipe["version"],
+                    "name": recipe["name"],
+                    "unit": "100g",
+                    # Rounding can push pure protein or sugar past 100 by a hair.
+                    "values": {
+                        name: value
+                        if name == "calories" or value is None
+                        else min(value, 100.0)
+                        for name, value in values.items()
+                    },
+                    "serving_grams": None,
+                }
+        owned = self.favorite_recipes(user_id)
+        for favorite, updated in favorites:
+            key = favorite.name.casefold()
+            # A recipe's own favorite only repeats the recipe.
+            if (
+                key in found
+                or favorite.favorite_id in owned
+                or not matches(favorite.name)
+            ):
+                continue
+            # Saving a favorite counts as a use: a new one must not be last.
+            scores[key] = scores.get(key, 0.0) + use(updated)
+            found[key] = {
+                "source": "favorite",
+                "id": favorite.favorite_id,
+                "version": favorite_data(favorite)["version"],
+                "name": favorite.name,
+                "unit": favorite.unit,
+                "values": {
+                    name: getattr(favorite, name + "_per_100g")
+                    for name in ("calories", "protein", "fat", "carbs")
+                },
+                "serving_grams": favorite.serving_grams
+                if favorite.unit == "serving"
+                else None,
+            }
+        logged = {key for key in latest if matches(key)}
+        start = " ".join(terms)
+        keys = sorted(
+            found.keys() | logged,
+            key=lambda key: (
+                not (start and food_key(key).startswith(start)),
+                -scores[key],
+                -latest.get(key, 0),
+                key,
+            ),
+        )[:MAX_FOUND_FOODS]
+        entries = self._entries_by_id(
+            user_id, [latest[key] for key in keys if key in latest]
+        )
+        items = []
+        for key in keys:
+            entry = entries.get(latest.get(key, 0))
+            item = found.get(key) or self._logged_food(entry)
+            if item is None:
+                # Deleted in the bot between the two queries.
+                continue
+            serving = item["unit"] == "serving"
+            amount = None
+            if entry is not None:
+                nutrition = entry.nutrition
+                amount = nutrition.servings
+                if not serving:
+                    amount = None if nutrition.servings else nutrition.grams
+            item["amount"] = amount or (1.0 if serving else 100.0)
+            item["calories"] = (
+                item["values"]["calories"] * item["amount"] / (1 if serving else 100)
+            )
+            items.append(item)
+        return {"items": items}
+
+    @staticmethod
+    def _logged_food(entry: FoodEntry | None) -> dict | None:
+        if entry is None:
+            return None
+        data = entry_data(entry)
+        nutrition = entry.nutrition
+        return {
+            "source": "recent",
+            "id": entry.entry_id,
+            "version": data["version"],
+            "name": entry.name,
+            "unit": data["unit"],
+            "values": data["values"],
+            "serving_grams": nutrition.grams / nutrition.servings
+            if nutrition.servings and nutrition.grams
+            else None,
+        }
+
+    def _entries_by_id(self, user_id: int, ids: list[int]) -> dict[int, FoodEntry]:
+        with self._connect() as connection:
+            return self._select_entries(connection, user_id, ids)
+
+    def _select_entries(self, connection, user_id, ids) -> dict[int, FoodEntry]:
+        """The user's entries among ``ids``; other users' are simply absent."""
+        marks = ",".join("?" * len(ids))
+        rows = connection.execute(
+            f"SELECT * FROM food_entries WHERE user_id=? AND entry_id IN ({marks})",
+            (user_id, *ids),
+        ).fetchall()
+        return {row["entry_id"]: self._row_to_entry(row) for row in rows}
 
     def mutate(self, user_id: int, key: str, action: str, data: dict) -> dict:
         """Commit the result and its replay receipt in the SAME SQLite transaction.
@@ -308,6 +554,12 @@ class WebStore(Database):
             return self._recipe(connection, user_id, action, data, zone, now)
         if action == "entry.create":
             return self._create(connection, user_id, data, zone, now)
+        if action == "entry.batch":
+            return self._batch(connection, user_id, data, zone, now)
+        if action == "entry.copy":
+            return self._copy(connection, user_id, data, zone, now)
+        if action.startswith("favorite."):
+            return self._favorite(connection, user_id, action, data, now)
         entry_id = data.get("entry_id")
         if type(entry_id) is not int or entry_id <= 0:
             raise ValidationError("Некорректная запись.")
@@ -485,13 +737,195 @@ class WebStore(Database):
             totals = self._totals(values, favorite.unit, favorite.serving_grams)
             name = favorite.name
         else:
-            unit = data.get("unit", "100g")
-            if unit not in ("100g", "serving"):
-                raise ValidationError("Некорректная единица измерения.")
-            name = self._name(data)
-            totals = self._totals(data, unit, number(data, "serving_grams", True))
+            name, totals = self._food(data)
         entry_id = self._insert_entry(connection, user_id, timestamp, name, totals)
         return entry_data(self._owned_entry(connection, user_id, entry_id))
+
+    def _food(self, data) -> tuple[str, NutritionTotals]:
+        """The name and totals of a food given by its values and amount."""
+        unit = data.get("unit", "100g")
+        if unit not in ("100g", "serving"):
+            raise ValidationError("Некорректная единица измерения.")
+        name = self._name(data)
+        return name, self._totals(data, unit, number(data, "serving_grams", True))
+
+    def _batch(self, connection, user_id, data, zone, now):
+        """Several foods, and possibly a weight, eaten at one time."""
+        items = data.get("items")
+        if set(data) - {"eaten_at", "items", "weight_kg"} or not isinstance(
+            items, list
+        ):
+            raise ValidationError(INVALID_INPUT)
+        if not 1 <= len(items) <= MAX_BATCH_ITEMS:
+            raise ValidationError(
+                f"За один раз можно записать от 1 до {MAX_BATCH_ITEMS} продуктов."
+            )
+        timestamp = entry_time(data.get("eaten_at"), zone, now)
+        weight = number(data, "weight_kg", True)
+        if weight is not None:
+            check_weight_kg(weight)
+        foods = []
+        for position, item in enumerate(items, 1):
+            if not isinstance(item, dict) or set(item) - {
+                "name",
+                "unit",
+                "calories",
+                "protein",
+                "fat",
+                "carbs",
+                "grams",
+                "amount",
+                "serving_grams",
+            }:
+                raise ValidationError(INVALID_INPUT)
+            try:
+                foods.append(self._food(item))
+            except ValidationError as exc:
+                # Say which of the many foods to look at.
+                detail = str(exc)
+                if not has_russian(detail):
+                    detail = "проверьте название, количество и пищевую ценность."
+                raise ValidationError(f"Продукт {position}: {detail}") from None
+        ids = [
+            self._insert_entry(connection, user_id, timestamp, name, totals)
+            for name, totals in foods
+        ]
+        saved_weight = None
+        if weight is not None:
+            weight_id = connection.execute(
+                "INSERT INTO weights(user_id, measured_at_utc, weight_kg) VALUES (?,?,?)",
+                (user_id, timestamp, weight),
+            ).lastrowid
+            saved_weight = weight_data(
+                self._row_to_weight(
+                    connection.execute(
+                        "SELECT * FROM weights WHERE weight_id=?", (weight_id,)
+                    ).fetchone()
+                )
+            )
+        return {
+            "entries": self._saved_entries(connection, user_id, ids),
+            "weight": saved_weight,
+        }
+
+    def _saved_entries(self, connection, user_id, ids) -> list[dict]:
+        saved = self._select_entries(connection, user_id, ids)
+        return [entry_data(saved[entry_id]) for entry_id in ids]
+
+    def _copy(self, connection, user_id, data, zone, now):
+        """Repeat entries, a whole meal or day, on another day."""
+        ids = data.get("entry_ids")
+        if (
+            set(data) != {"entry_ids", "day"}
+            or not isinstance(ids, list)
+            or not isinstance(data["day"], str)
+            or not all(type(item) is int and item > 0 for item in ids)
+            or len(set(ids)) != len(ids)
+        ):
+            raise ValidationError(INVALID_INPUT)
+        if not 1 <= len(ids) <= MAX_COPIED_ENTRIES:
+            raise ValidationError(
+                f"За один раз можно скопировать от 1 до {MAX_COPIED_ENTRIES} записей."
+            )
+        try:
+            day = date.fromisoformat(data["day"])
+        except ValueError:
+            raise ValidationError("Выберите доступную дату дневника.") from None
+        if day > local_date(now, zone):
+            raise ValidationError("Дата и время не могут быть в будущем.")
+        if day < local_date(now - MAX_ENTRY_AGE_SECONDS, zone):
+            raise ValidationError("Можно скопировать не более чем на год назад.")
+        found = self._select_entries(connection, user_id, ids)
+        if len(found) != len(ids):
+            raise NotFound("Одна из записей уже удалена. Обновите дневник.")
+        sources = sorted(
+            found.values(), key=lambda entry: (entry.eaten_at_utc, entry.entry_id)
+        )
+        copies = [
+            self._insert_entry(
+                connection,
+                user_id,
+                copied_time(entry.eaten_at_utc, day, zone, now),
+                entry.name,
+                entry.nutrition,
+            )
+            for entry in sources
+        ]
+        return {"entries": self._saved_entries(connection, user_id, copies)}
+
+    def _favorite(self, connection, user_id, action, data, now):
+        favorite_id = data.get("favorite_id")
+        row = connection.execute(
+            "SELECT * FROM favorite_foods WHERE user_id=? AND favorite_id=?",
+            (user_id, favorite_id),
+        ).fetchone()
+        if row is None:
+            raise NotFound("Избранное не найдено.")
+        if connection.execute(
+            "SELECT 1 FROM recipes WHERE favorite_id=?", (favorite_id,)
+        ).fetchone():
+            raise StateConflict(
+                "Это избранное создано из блюда. Откройте блюдо и измените или удалите его там."
+            )
+        current = self._row_to_favorite(row)
+        if data.get("version") != favorite_data(current)["version"]:
+            raise StateConflict("Избранное изменилось. Обновите список и повторите.")
+        if action == "favorite.delete":
+            # Bot dialogs that had selected it end with it (ON DELETE CASCADE).
+            connection.execute(
+                "DELETE FROM favorite_foods WHERE user_id=? AND favorite_id=?",
+                (user_id, favorite_id),
+            )
+            return {"ok": True}
+        if action != "favorite.update":
+            raise ValidationError("Неизвестная операция.")
+        values = ("calories", "protein", "fat", "carbs")
+        if set(data) != {
+            "favorite_id",
+            "version",
+            "name",
+            "unit",
+            "serving_grams",
+            *values,
+        } or data["unit"] not in ("100g", "serving"):
+            raise ValidationError(INVALID_INPUT)
+        name, unit = self._name(data), data["unit"]
+        nutrition = [number(data, key, key != "calories") for key in values]
+        serving_grams = number(data, "serving_grams", True)
+        if unit == "100g":
+            check_calories_per_100g(nutrition[0])
+            serving_grams = None
+        self._validate_favorite_values(unit, *nutrition, serving_grams)
+        if connection.execute(
+            "SELECT 1 FROM favorite_foods WHERE user_id=? AND name_key=? AND favorite_id<>?",
+            (user_id, name.casefold(), favorite_id),
+        ).fetchone():
+            raise ValidationError("Избранное с таким названием уже есть.")
+        if unit != current.unit:
+            # A bot dialog may be waiting for an amount in the old unit, and
+            # would log a reply of "150" grams as 150 servings.
+            connection.execute(
+                "DELETE FROM sessions WHERE user_id=? AND selected_favorite_id=?",
+                (user_id, favorite_id),
+            )
+        connection.execute(
+            "UPDATE favorite_foods SET name=?,name_key=?,unit=?,serving_grams=?,calories_per_100g=?,protein_per_100g=?,fat_per_100g=?,carbs_per_100g=?,updated_at_utc=? WHERE user_id=? AND favorite_id=?",
+            (
+                name,
+                name.casefold(),
+                unit,
+                serving_grams,
+                *nutrition,
+                now,
+                user_id,
+                favorite_id,
+            ),
+        )
+        row = connection.execute(
+            "SELECT * FROM favorite_foods WHERE user_id=? AND favorite_id=?",
+            (user_id, favorite_id),
+        ).fetchone()
+        return favorite_data(self._row_to_favorite(row))
 
     def recipes(self, user_id: int) -> dict:
         with self._connect() as connection:

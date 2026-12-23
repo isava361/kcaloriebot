@@ -24,11 +24,11 @@ class GoalParsingTests(unittest.TestCase):
 
     def test_bare_number_keeps_the_original_messages(self) -> None:
         for text, message in (
-            ("0", "greater than zero"),
-            ("-5", "greater than zero"),
-            ("abc", "must be a number"),
-            ("50001", "no more than 50000"),
-            ("nan", "must be finite"),
+            ("0", "больше нуля"),
+            ("-5", "больше нуля"),
+            ("abc", "введите число"),
+            ("50001", "не больше 50 000 ккал"),
+            ("nan", "такое число не подходит"),
         ):
             with self.subTest(text=text):
                 with self.assertRaisesRegex(ValidationError, message):
@@ -123,14 +123,14 @@ def stats(
 class GoalProgressRenderingTests(unittest.TestCase):
     def test_calorie_line_is_unchanged_without_macro_goals(self) -> None:
         self.assertEqual(
-            "Today: 100 kcal.", today_progress_text(stats(1, 100.0), Goals())
+            "Сегодня: 100 ккал.", today_progress_text(stats(1, 100.0), Goals())
         )
         self.assertEqual(
-            "Today: 100 / 2000 kcal (1900 left).",
+            "Сегодня: 100 / 2000 ккал (осталось 1900).",
             today_progress_text(stats(1, 100.0), Goals(calories=2000.0)),
         )
         self.assertEqual(
-            "Today: 2100 / 2000 kcal (100 over).",
+            "Сегодня: 2100 / 2000 ккал (больше на 100).",
             today_progress_text(stats(1, 2100.0), Goals(calories=2000.0)),
         )
 
@@ -139,65 +139,64 @@ class GoalProgressRenderingTests(unittest.TestCase):
             stats(2, 900.0, protein=95.0, protein_known=2, fat=80.0, fat_known=2),
             Goals(2000.0, 150.0, 70.0, None),
         )
-        self.assertIn("Today: 900 / 2000 kcal (1100 left).", text)
-        self.assertIn("protein 95 / 150 g (55 left)", text)
-        self.assertIn("fat 80 / 70 g (10 over)", text)
-        self.assertNotIn("carbs", text)
+        self.assertIn("Сегодня: 900 / 2000 ккал (осталось 1100).", text)
+        self.assertIn("белки 95 / 150 г (осталось 55)", text)
+        self.assertIn("жиры 80 / 70 г (больше на 10)", text)
+        self.assertNotIn("углеводы", text)
 
     def test_partial_macro_coverage_is_a_lower_bound(self) -> None:
         text = today_progress_text(
             stats(3, 900.0, protein=60.0, protein_known=2),
             Goals(protein=150.0, carbs=200.0),
         )
-        self.assertIn("protein at least 60 / 150 g (known for 2/3 entries)", text)
-        self.assertNotIn("left", text.split("\n")[1])
-        self.assertIn("carbs not recorded / 200 g", text)
+        self.assertIn("белки не меньше 60 / 150 г (указаны в 2 из 3 записей)", text)
+        self.assertNotIn("осталось", text.split("\n")[1])
+        self.assertIn("углеводы не указаны / 200 г", text)
 
     def test_no_entries_yet_counts_from_zero(self) -> None:
         text = today_progress_text(stats(0, 0.0), Goals(protein=150.0))
-        self.assertIn("protein 0 / 150 g (150 left)", text)
+        self.assertIn("белки 0 / 150 г (осталось 150)", text)
 
     def test_diary_totals_show_macro_goals_honestly(self) -> None:
         text = stats_totals_text(
-            "Today's totals",
+            "Итого за сегодня",
             stats(3, 900.0, protein=60.0, protein_known=2, fat=30.0, fat_known=3),
             2000.0,
             Goals(2000.0, 150.0, 70.0, None),
         )
-        self.assertIn("Calories: 900 kcal / 2000 goal (1100 left)", text)
+        self.assertIn("Калории: 900 ккал / цель 2000 (осталось 1100)", text)
         self.assertIn(
-            "Protein: 60 g (partial: 2/3 entries) / 150 g goal (remaining unknown)",
+            "Белки: 60 г (указаны в 2 из 3 записей) / цель 150 г (остаток неизвестен)",
             text,
         )
-        self.assertIn("Fat: 30 g / 70 g goal (40 left)", text)
-        self.assertIn("Carbs: not recorded", text)
-        self.assertNotIn("Carbs: not recorded (partial: 0/3 entries) /", text)
+        self.assertIn("Жиры: 30 г / цель 70 г (осталось 40)", text)
+        self.assertIn("Углеводы: не указаны", text)
+        self.assertNotIn("Углеводы: не указаны /", text)
 
     def test_diary_totals_with_goals_but_no_macros_recorded(self) -> None:
         text = stats_totals_text(
-            "Today's totals", stats(1, 100.0), None, Goals(protein=150.0)
+            "Итого за сегодня", stats(1, 100.0), None, Goals(protein=150.0)
         )
         self.assertIn(
-            "Protein: not recorded (partial: 0/1 entries) / 150 g goal "
-            "(remaining unknown)",
+            "Белки: не указаны / цель 150 г (остаток неизвестен)",
             text,
         )
         self.assertEqual(
-            "Today's totals:\nCalories: 100 kcal\nMacros not recorded",
-            stats_totals_text("Today's totals", stats(1, 100.0), None, Goals()),
+            "Итого за сегодня:\nКалории: 100 ккал\nБЖУ не указаны",
+            stats_totals_text("Итого за сегодня", stats(1, 100.0), None, Goals()),
         )
 
     def test_partial_coverage_already_over_the_goal(self) -> None:
         self.assertEqual(
-            "150 g goal (over by at least 10)", macro_goal_progress(160.0, 1, 2, 150.0)
+            "цель 150 г (больше минимум на 10)", macro_goal_progress(160.0, 1, 2, 150.0)
         )
 
     def test_goals_summary_uses_the_input_format(self) -> None:
         self.assertEqual(
-            "2000 kcal p150 f70.5 c200",
+            "2000 ккал б150 ж70,5 у200",
             goals_summary(Goals(2000.0, 150.0, 70.5, 200.0)),
         )
-        self.assertEqual("p120", goals_summary(Goals(protein=120.0)))
+        self.assertEqual("б120", goals_summary(Goals(protein=120.0)))
         self.assertEqual("", goals_summary(Goals()))
         self.assertEqual(
             {"calories": 2000.0, "protein": 150.0, "fat": 70.5, "carbs": 200.0},

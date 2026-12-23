@@ -26,12 +26,26 @@ class Settings:
     anthropic_workspace_id: Optional[str] = None
     photo_model: str = "claude-haiku-5-5"
     photo_effort: str = "high"
+    # The account that may run admin commands, and everyone whose photos and
+    # descriptions may be sent to Claude (at the key owner's expense).
+    admin_user_id: Optional[int] = None
+    ai_user_ids: frozenset[int] = frozenset()
 
     def __repr__(self) -> str:
         return (
             "Settings(bot_token='<redacted>', "
             f"database_path={self.database_path!r}, log_level={self.log_level!r})"
         )
+
+
+def _user_ids(name: str, raw: str) -> tuple[int, ...]:
+    """Telegram user IDs separated by commas or spaces, in the order given."""
+    ids = []
+    for part in raw.replace(",", " ").split():
+        if not (part.isascii() and part.isdigit() and 0 < int(part) < 2**63):
+            raise ConfigError(f"{name} must contain numeric Telegram user IDs.")
+        ids.append(int(part))
+    return tuple(ids)
 
 
 def load_settings(environ: Optional[Mapping[str, str]] = None) -> Settings:
@@ -74,6 +88,11 @@ def load_settings(environ: Optional[Mapping[str, str]] = None) -> Settings:
     photo_effort = values.get("PHOTO_EFFORT", "").strip().lower() or "high"
     if photo_effort not in PHOTO_EFFORTS:
         raise ConfigError(f"PHOTO_EFFORT must be one of: {', '.join(PHOTO_EFFORTS)}.")
+    admins = _user_ids("ADMIN_USER_ID", values.get("ADMIN_USER_ID", ""))
+    if len(admins) > 1:
+        raise ConfigError("ADMIN_USER_ID must be a single Telegram user ID.")
+    # Without its own list, Claude is available to the administrator only.
+    ai_users = _user_ids("AI_USER_IDS", values.get("AI_USER_IDS", "")) or admins
     return Settings(
         bot_token=token,
         database_path=database_path,
@@ -84,4 +103,6 @@ def load_settings(environ: Optional[Mapping[str, str]] = None) -> Settings:
         anthropic_workspace_id=values.get("ANTHROPIC_WORKSPACE_ID", "").strip() or None,
         photo_model=photo_model,
         photo_effort=photo_effort,
+        admin_user_id=admins[0] if admins else None,
+        ai_user_ids=frozenset(ai_users),
     )

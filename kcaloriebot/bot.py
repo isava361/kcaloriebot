@@ -8,7 +8,14 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Optional, TypeVar
 from urllib.parse import urljoin
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
+from telegram import (
+    BotCommand,
+    BotCommandScopeChat,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Update,
+    WebAppInfo,
+)
 from telegram.constants import ChatType, ParseMode
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
@@ -40,6 +47,7 @@ from .photo_ai import (
     MAX_REQUEST_IMAGE_BYTES,
     SUPPORTED_MEDIA_TYPES,
     OwnerFood,
+    PhotoAnalysis,
     PhotoAnalyzer,
     PhotoImage,
     PhotoUnavailable,
@@ -52,6 +60,7 @@ from .photo_proposals import (
     SAVED,
     PhotoProposal,
     PhotoProposalStore,
+    food_totals,
     has_proposal_buttons,
     missing_weight_alert,
     proposal_keyboard,
@@ -62,6 +71,8 @@ from .photo_proposals import (
 )
 from .domain import (
     EARLIEST_DIARY_DATE,
+    NUTRIENT_LABELS,
+    AmbiguousQuickAdd,
     FoodEntry,
     WeightRecord,
     UNIT_100G,
@@ -77,6 +88,7 @@ from .domain import (
     canonical_timezone,
     day_bounds,
     local_date,
+    local_datetime,
     minute_text,
     month_bounds,
     normalize_food_name,
@@ -97,6 +109,48 @@ from .domain import (
     validate_macro_sum,
 )
 from .render import (
+    ADD_FOOD,
+    APPLE_HEALTH,
+    BUTTON_LABELS,
+    CANCEL,
+    DAILY_GOAL,
+    DIARY,
+    DO_NOT_SAVE,
+    ENTER_MANUALLY,
+    EXPORT_DATA,
+    FAVORITES,
+    MAIN_MENU,
+    MENU_HINT,
+    MENU_PROMPT,
+    MONTH_STATS,
+    PER_SERVING,
+    RECENT,
+    REMINDERS,
+    REMINDER_OFF,
+    REMOVE_GOALS,
+    SAME_AS_LAST_TIME,
+    SAVE_FAVORITE,
+    SEARCH_FAVORITES,
+    SETTINGS,
+    SETTINGS_PROMPT,
+    SET_TIMEZONE_FIRST,
+    SKIP,
+    STATISTICS,
+    STATISTICS_PROMPT,
+    TIMEZONE,
+    UNNAMED_FOOD,
+    WEEK_STATS,
+    WEIGHT,
+    WEIGHT_EDIT_PROMPT,
+    button_action,
+    day_text,
+    kg_change,
+    kg_text,
+    month_title,
+    other_day_progress_text,
+    plural,
+    relative_day,
+    weekday_text,
     CANCEL_KEYBOARD,
     ENTRY_GRAMS_PROMPT,
     ENTRY_NAME_PROMPT,
@@ -180,6 +234,10 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+NOT_SAVED_AS_FAVORITE = "В избранное не сохранено. Запись осталась в дневнике."
+NON_TEXT_HINT = "Здесь нужен текст. Выберите действие на клавиатуре."
+REMINDER_TURNED_OFF = "Вечернее напоминание выключено."
+ACTION_EXPIRED = "Кнопка устарела или не работает."
 T = TypeVar("T")
 # An input prompt survives restarts and /start resumes it, but only while it is
 # in use: a draft left idle this long is abandoned, so a message sent later (say,
@@ -199,9 +257,6 @@ READ_ONLY_CALLBACKS = frozenset(
         "export",
     }
 )
-# The only Telegram account allowed to run /users and have Claude recognize
-# food in photos and text descriptions.
-ADMIN_USER_ID = 193117018
 
 
 @dataclass
@@ -214,6 +269,16 @@ class Turn:
     message: Any
     session: Optional[Session]
     session_expired: bool
+
+
+def _is_admin(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> bool:
+    """Whether this account may run admin commands (ADMIN_USER_ID)."""
+    return user_id == context.application.bot_data.get("admin_user_id")
+
+
+def _may_use_ai(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> bool:
+    """Whether this account's food may be sent to Claude (AI_USER_IDS)."""
+    return user_id in context.application.bot_data.get("ai_user_ids", ())
 
 
 def _db(context: ContextTypes.DEFAULT_TYPE) -> Database:
@@ -261,17 +326,17 @@ async def _require_private(update: Update) -> bool:
         return True
     if chat is None:
         if update.callback_query is not None:
-            await _answer(update.callback_query, "This action is unavailable.")
+            await _answer(update.callback_query, "Это действие недоступно.")
         return False
     if update.callback_query is not None:
         await _answer(
             update.callback_query,
-            "Open the bot in a private chat to protect your food data.",
+            "Откройте личный чат с ботом: дневник питания виден только вам.",
             show_alert=True,
         )
     elif update.effective_message is not None:
         await update.effective_message.reply_text(
-            "Please use this bot in a private chat to protect your food data."
+            "Напишите боту в личный чат: дневник питания виден только вам."
         )
     return False
 
@@ -347,7 +412,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
     await turn.message.reply_text(
-        "Welcome to the Calorie Calculator Bot.", reply_markup=MAIN_KEYBOARD
+        f"Это дневник питания. {MENU_HINT}", reply_markup=MAIN_KEYBOARD
     )
 
 
@@ -370,10 +435,10 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await _call(database.clear_session, turn.user_id, turn.chat_id)
     text = (
-        "Favorite was not saved. The food entry remains in your diary."
+        NOT_SAVED_AS_FAVORITE
         if turn.session is not None
         and turn.session.state == SessionState.WAIT_SAVE_FAVORITE
-        else "Cancelled."
+        else "Отменено."
     )
     await turn.message.reply_text(text, reply_markup=MAIN_KEYBOARD)
     if turn.session is not None:
@@ -391,7 +456,8 @@ async def update_timezone(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             active, await _call(database.get_timezone, turn.user_id) is not None
         )
         await turn.message.reply_text(
-            "Finish or cancel the current input before changing timezone.\n\n" + prompt,
+            "Сначала завершите или отмените текущий ввод, затем меняйте часовой "
+            "пояс.\n\n" + prompt,
             reply_markup=markup,
         )
         await _mark_prompt_delivered(database, active)
@@ -417,7 +483,8 @@ async def add_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             turn.session, await _call(database.get_timezone, turn.user_id) is not None
         )
         await turn.message.reply_text(
-            "Finish or cancel the current input before adding food.\n\n" + prompt,
+            "Сначала завершите или отмените текущий ввод, затем добавляйте еду.\n\n"
+            + prompt,
             reply_markup=markup,
         )
         await _mark_prompt_delivered(database, turn.session)
@@ -435,8 +502,13 @@ async def add_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     parts = turn.message.text.split(maxsplit=1)
     payload = parts[1].strip() if len(parts) > 1 else ""
-    if not payload or not await _log_quick_add(turn, payload):
-        await turn.message.reply_text(QUICK_ADD_USAGE, reply_markup=MAIN_KEYBOARD)
+    usage = QUICK_ADD_USAGE
+    try:
+        if payload and await _log_quick_add(turn, payload):
+            return
+    except AmbiguousQuickAdd as exc:
+        usage = str(exc)
+    await turn.message.reply_text(usage, reply_markup=MAIN_KEYBOARD)
 
 
 async def _start_weight_prompt(turn: Turn) -> None:
@@ -464,7 +536,8 @@ async def weight_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             turn.session, await _call(database.get_timezone, turn.user_id) is not None
         )
         await turn.message.reply_text(
-            "Finish or cancel the current input before logging weight.\n\n" + prompt,
+            "Сначала завершите или отмените текущий ввод, затем записывайте вес.\n\n"
+            + prompt,
             reply_markup=markup,
         )
         await _mark_prompt_delivered(database, turn.session)
@@ -501,9 +574,15 @@ async def weight_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 async def _log_quick_add(turn: Turn, text: str) -> bool:
-    """Try to log the text as a one-message food entry; True when handled."""
+    """Try to log the text as a one-message food entry; True when handled.
+
+    AmbiguousQuickAdd is left to the caller, which may have a better answer
+    than its hint.
+    """
     try:
         quick = parse_quick_add(text)
+    except AmbiguousQuickAdd:
+        raise
     except ValidationError as exc:
         await turn.message.reply_text(str(exc), reply_markup=MAIN_KEYBOARD)
         return True
@@ -541,6 +620,25 @@ async def _today_progress(database: Database, user_id: int) -> str:
     return today_progress_text(stats, goals)
 
 
+async def _entry_day_progress(database: Database, user_id: int, entry: Any) -> str:
+    """Progress of the entry's own local day, which is named unless it is today.
+
+    A message can be processed after midnight, or after an outage, while its
+    entry keeps the time it was sent.
+    """
+    timezone_name = await _call(database.get_timezone, user_id)
+    if timezone_name is not None:
+        day = local_date(entry.eaten_at_utc, timezone_name)
+        today = local_date(database.now_epoch(), timezone_name)
+        if day != today:
+            bounds = day_bounds(day, timezone_name)
+            stats = await _call(
+                database.stats, user_id, bounds.start_utc, bounds.end_utc
+            )
+            return other_day_progress_text(day, today, stats)
+    return await _today_progress(database, user_id)
+
+
 async def _send_receipt(
     database: Database,
     user_id: int,
@@ -549,21 +647,21 @@ async def _send_receipt(
     restore_keyboard: bool = False,
 ) -> None:
     """Confirm a saved entry with its details and Undo/Edit inline actions."""
-    progress = await _today_progress(database, user_id)
+    progress = await _entry_day_progress(database, user_id, entry)
     text = (
-        f"Added {entry.name or 'food'} · {amount_text(entry.nutrition)}\n"
-        f"{entry.nutrition.calories:.0f} kcal\n"
+        f"Записано: {entry.name or UNNAMED_FOOD} · {amount_text(entry.nutrition)}\n"
+        f"{entry.nutrition.calories:.0f} ккал\n"
         f"{macro_text(entry.nutrition.protein, entry.nutrition.fat, entry.nutrition.carbs)}\n"
         f"{progress}"
     )
     rows = [
         [
             InlineKeyboardButton(
-                "Undo",
+                "Отменить",
                 callback_data=(f"entry:undo:{entry.entry_id}:{database.now_epoch()}"),
             ),
             InlineKeyboardButton(
-                "Edit", callback_data=f"entry:view:{entry.entry_id}:0"
+                "Изменить", callback_data=f"entry:view:{entry.entry_id}:0"
             ),
         ]
     ]
@@ -571,13 +669,13 @@ async def _send_receipt(
         rows.append(
             [
                 InlineKeyboardButton(
-                    "Save as favorite",
+                    "В избранное",
                     callback_data=f"entry:fav:{entry.entry_id}",
                 )
             ]
         )
     if restore_keyboard:
-        await message.reply_text("Saved to your diary.", reply_markup=MAIN_KEYBOARD)
+        await message.reply_text("Сохранено в дневник.", reply_markup=MAIN_KEYBOARD)
     await message.reply_text(text, reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -592,14 +690,14 @@ async def _send_weight_receipt(
 ) -> None:
     if restore_keyboard:
         await message.reply_text(
-            "Weight updated." if edited else "Weight recorded.",
+            "Вес исправлен." if edited else "Вес записан.",
             reply_markup=STATS_KEYBOARD,
         )
     timezone_name = await _call(database.get_timezone, user_id)
     measured_on = local_date(record.measured_at_utc, timezone_name or "UTC")
     summary = await _weight_summary(database, user_id)
-    label = "Measurement:" if viewing else "Updated" if edited else "Recorded"
-    text = f"{label} {record.weight_kg:.1f} kg · {measured_on:%d %b %Y}"
+    label = "Измерение" if viewing else "Исправлено" if edited else "Записано"
+    text = f"{label}: {kg_text(record.weight_kg)} · {day_text(measured_on)}"
     if summary:
         text += f"\n\n{summary}"
     await message.reply_text(
@@ -608,19 +706,15 @@ async def _send_weight_receipt(
             [
                 [
                     InlineKeyboardButton(
-                        "Edit measurement",
+                        "Исправить",
                         callback_data=f"weight:edit:{record.weight_id}",
                     ),
                     InlineKeyboardButton(
-                        "Remove measurement" if edited or viewing else "Undo",
+                        "Удалить измерение" if edited or viewing else "Отменить",
                         callback_data=f"weight:undo:{record.weight_id}",
                     ),
                 ],
-                [
-                    InlineKeyboardButton(
-                        "Back to progress", callback_data="menu:progress"
-                    )
-                ],
+                [InlineKeyboardButton("К статистике", callback_data="menu:progress")],
             ]
         ),
     )
@@ -636,9 +730,8 @@ async def _entry_card(
     timezone_name = await _call(database.get_timezone, user_id)
     if day is None and timezone_name is not None:
         day = local_date(entry.eaten_at_utc, timezone_name).isoformat()
-    return entry_details(entry, timezone_name), InlineKeyboardMarkup(
-        entry_action_rows(entry, offset, day)
-    )
+    text = f"{entry_details(entry, timezone_name)}\n\nЧто изменить?"
+    return text, InlineKeyboardMarkup(entry_action_rows(entry, offset, day))
 
 
 async def _return_to_item(turn: Turn, session: Session) -> None:
@@ -698,7 +791,7 @@ async def _weight_summary(database: Database, user_id: int) -> Optional[str]:
         return None
     timezone_name = await _call(database.get_timezone, user_id)
     if timezone_name is None:
-        return f"Latest weight: {latest.weight_kg:.1f} kg."
+        return f"Последний вес: {kg_text(latest.weight_kg)}."
     today = local_date(database.now_epoch(), timezone_name)
     week_start = day_bounds(today - timedelta(days=6), timezone_name).start_utc
     week_end = day_bounds(today, timezone_name).end_utc
@@ -706,11 +799,13 @@ async def _weight_summary(database: Database, user_id: int) -> Optional[str]:
     current = await _call(database.average_weight, user_id, week_start, week_end)
     previous = await _call(database.average_weight, user_id, previous_start, week_start)
     measured_on = local_date(latest.measured_at_utc, timezone_name)
-    lines = [f"Latest weight: {latest.weight_kg:.1f} kg ({measured_on.isoformat()})."]
+    lines = [
+        f"Последний вес: {kg_text(latest.weight_kg)} ({day_text(measured_on, today)})."
+    ]
     if current is not None:
-        line = f"7-day average: {current:.1f} kg"
+        line = f"Среднее за 7 дней: {kg_text(current)}"
         if previous is not None:
-            line += f" ({current - previous:+.1f} kg vs previous week)"
+            line += f" ({kg_change(current - previous)} к прошлой неделе)"
         lines.append(line + ".")
     return "\n".join(lines)
 
@@ -724,14 +819,15 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if await _handle_photo_correction(turn, context, text):
         return
 
-    if text == "Cancel":
+    text = button_action(text)
+    if text == CANCEL:
         if (
             turn.session is not None
             and turn.session.state == SessionState.WAIT_SAVE_FAVORITE
         ):
             await _call(database.clear_session, turn.user_id, turn.chat_id)
             await turn.message.reply_text(
-                "Favorite was not saved. The food entry remains in your diary.",
+                NOT_SAVED_AS_FAVORITE,
                 reply_markup=MAIN_KEYBOARD,
             )
             return
@@ -748,14 +844,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 turn.chat_id,
                 SessionState.WAIT_TIMEZONE,
                 turn.message,
-                "The previous input expired. Enter your timezone to continue:",
+                "Прошлый ввод устарел. Чтобы продолжить, укажите часовой пояс:",
                 TIMEZONE_REQUIRED_MARKUP,
             )
             return
         # The draft was abandoned; this message is not its answer, so it is
         # handled as if no input were open.
         await turn.message.reply_text(
-            "The previous unfinished input expired.", reply_markup=MAIN_KEYBOARD
+            "Прошлый незавершённый ввод устарел.", reply_markup=MAIN_KEYBOARD
         )
     message_id = getattr(turn.message, "message_id", None)
     if session is not None and (
@@ -764,9 +860,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     ):
         prompt, markup = session_prompt(session, timezone_name is not None)
         prefix = (
-            "The previous prompt was not confirmed."
+            "Прошлый вопрос мог не дойти."
             if session.prompt_pending
-            else "That message was already processed."
+            else "Это сообщение уже обработано."
         )
         await turn.message.reply_text(f"{prefix}\n\n{prompt}", reply_markup=markup)
         if session.prompt_pending:
@@ -790,7 +886,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await _handle_session_text(update, context, session, text)
         return
 
-    if text.casefold() == "add food":
+    if text == ADD_FOOD:
         await _start_with_prompt(
             database,
             turn.user_id,
@@ -800,27 +896,21 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             FOOD_NAME_PROMPT,
             SKIP_KEYBOARD,
         )
-    elif text in {"Food Today", "Diary"}:
+    elif text == DIARY:
         await _show_entries(update, context, 0)
-    elif text in {"Statistics", "Progress"}:
-        await turn.message.reply_text(
-            "Progress — view your food statistics or record your weight:",
-            reply_markup=STATS_KEYBOARD,
-        )
-    elif text == "Settings":
-        await turn.message.reply_text(
-            "Settings — goals, reminders, timezone, Apple Health and data export:",
-            reply_markup=SETTINGS_KEYBOARD,
-        )
-    elif text == "Apple Health":
+    elif text == STATISTICS:
+        await turn.message.reply_text(STATISTICS_PROMPT, reply_markup=STATS_KEYBOARD)
+    elif text == SETTINGS:
+        await turn.message.reply_text(SETTINGS_PROMPT, reply_markup=SETTINGS_KEYBOARD)
+    elif text == APPLE_HEALTH:
         await _health_action(update, context, [])
-    elif text == "Export data":
+    elif text == EXPORT_DATA:
         await _send_export(turn, timezone_name)
-    elif text == "Week Stats":
+    elif text == WEEK_STATS:
         await _show_daily_stats(update, context, Period.WEEK, 0)
-    elif text == "Month Stats":
+    elif text == MONTH_STATS:
         await _show_daily_stats(update, context, Period.MONTH, 0)
-    elif text.casefold() == "search favorites":
+    elif text == SEARCH_FAVORITES:
         await _start_with_prompt(
             database,
             turn.user_id,
@@ -830,14 +920,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             FAVORITE_SEARCH_PROMPT,
             CANCEL_KEYBOARD,
         )
-    elif text in {"My Favorites", "Favorites"}:
+    elif text == FAVORITES:
         await _show_favorites(update, context, 0)
-    elif text.casefold() == "recent foods":
+    elif text == RECENT:
         await _show_recent(update, context)
-    elif text.casefold() == "daily goal":
+    elif text == DAILY_GOAL:
         goals = await _call(database.get_goals, turn.user_id)
         current = goals_summary(goals)
-        prompt = f"Your goals: {current}. {GOAL_PROMPT}" if current else GOAL_PROMPT
+        prompt = f"Ваши цели: {current}. {GOAL_PROMPT}" if current else GOAL_PROMPT
         await _start_with_prompt(
             database,
             turn.user_id,
@@ -847,9 +937,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             prompt,
             GOAL_KEYBOARD,
         )
-    elif text == "Weight":
+    elif text == WEIGHT:
         await _start_weight_prompt(turn)
-    elif text in {"Update Timezone", "Timezone"}:
+    elif text == TIMEZONE:
         await _start_with_prompt(
             database,
             turn.user_id,
@@ -859,18 +949,21 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             TIMEZONE_CHANGE_PROMPT,
             TIMEZONE_CHANGE_KEYBOARD,
         )
-    elif text in {"Back", "Main menu"}:
-        await turn.message.reply_text("Select an option:", reply_markup=MAIN_KEYBOARD)
-    elif text == "Reminders":
+    elif text == MAIN_MENU:
+        await turn.message.reply_text(MENU_PROMPT, reply_markup=MAIN_KEYBOARD)
+    elif text == REMINDERS:
         await _show_reminder_settings(database, turn.user_id, turn.message)
-    elif not await _log_quick_add(turn, text) and not await _propose_from_words(
-        turn, context, text
-    ):
-        await turn.message.reply_text(
-            "Choose an option from the keyboard, or log a food in one message, "
-            "for example: oatmeal 370 60.",
-            reply_markup=MAIN_KEYBOARD,
-        )
+    else:
+        hint = MENU_HINT
+        try:
+            if await _log_quick_add(turn, text):
+                return
+        except AmbiguousQuickAdd as exc:
+            # «творог 5 200 г»: Claude can tell a fat percentage from calories;
+            # without Claude the user is told how to write it.
+            hint = str(exc)
+        if not await _propose_from_words(turn, context, text):
+            await turn.message.reply_text(hint, reply_markup=MAIN_KEYBOARD)
 
 
 async def _handle_session_text(
@@ -893,13 +986,14 @@ async def _handle_session_text(
             timezone_name = canonical_timezone(text)
             await _call(database.complete_timezone_session, session, timezone_name, now)
             await message.reply_text(
-                f"Timezone set to {timezone_name}. Meals will appear on your local calendar day.\n\n"
-                "Tap Add food to log your first meal, or send a quick entry such as oatmeal 370 60 "
-                "(370 kcal per 100 g, 60 g eaten).",
+                f"Часовой пояс: {timezone_name}. Записи будут попадать в ваш "
+                f"местный день.\n\nЧтобы записать еду, нажмите «{ADD_FOOD}» или "
+                "отправьте одно сообщение: овсянка 370 60 (370 ккал на 100 г, "
+                "съедено 60 г).",
                 reply_markup=MAIN_KEYBOARD,
             )
         elif session.state == SessionState.WAIT_FOOD_NAME:
-            name = None if text == "Skip" else normalize_food_name(text)
+            name = None if text == SKIP else _typed_food_name(text)
             favorite = (
                 None
                 if name is None
@@ -924,8 +1018,8 @@ async def _handle_session_text(
                     selected_favorite_id=favorite.favorite_id,
                 )
                 await message.reply_text(
-                    f"Found favorite {favorite.name} "
-                    f"({favorite.calories_per_100g:.0f} kcal/serving). "
+                    f"Есть в избранном: {favorite.name} "
+                    f"({favorite.calories_per_100g:.0f} ккал на порцию). "
                     f"{FAVORITE_SERVINGS_PROMPT}",
                     reply_markup=FAVORITE_SERVINGS_MANUAL_KEYBOARD,
                 )
@@ -940,14 +1034,14 @@ async def _handle_session_text(
                     selected_favorite_id=favorite.favorite_id,
                 )
                 await message.reply_text(
-                    f"Found favorite {favorite.name} "
-                    f"({favorite.calories_per_100g:.0f} kcal/100 g). "
+                    f"Есть в избранном: {favorite.name} "
+                    f"({favorite.calories_per_100g:.0f} ккал на 100 г). "
                     f"{FAVORITE_MATCH_GRAMS_PROMPT}",
                     reply_markup=MANUAL_ENTRY_KEYBOARD,
                 )
                 await _mark_prompt_delivered(database, advanced)
         elif session.state == SessionState.WAIT_CALORIES:
-            if text == "Per Serving" and session.draft_unit == UNIT_100G:
+            if text == PER_SERVING and session.draft_unit == UNIT_100G:
                 await _advance_with_prompt(
                     database,
                     session,
@@ -994,7 +1088,7 @@ async def _handle_session_text(
                 )
         elif session.state == SessionState.WAIT_PROTEIN:
             protein = (
-                None if text == "Skip" else _parse_draft_macro(session, text, "Protein")
+                None if text == SKIP else _parse_draft_macro(session, text, "protein")
             )
             if session.draft_unit == UNIT_100G:
                 validate_macro_sum(
@@ -1009,7 +1103,7 @@ async def _handle_session_text(
                 protein_per_100g=protein,
             )
         elif session.state == SessionState.WAIT_FAT:
-            fat = None if text == "Skip" else _parse_draft_macro(session, text, "Fat")
+            fat = None if text == SKIP else _parse_draft_macro(session, text, "fat")
             if session.draft_unit == UNIT_100G:
                 validate_macro_sum(
                     session.protein_per_100g, fat, session.carbs_per_100g
@@ -1023,9 +1117,7 @@ async def _handle_session_text(
                 fat_per_100g=fat,
             )
         elif session.state == SessionState.WAIT_CARBS:
-            carbs = (
-                None if text == "Skip" else _parse_draft_macro(session, text, "Carbs")
-            )
+            carbs = None if text == SKIP else _parse_draft_macro(session, text, "carbs")
             if session.draft_unit == UNIT_100G:
                 validate_macro_sum(
                     session.protein_per_100g, session.fat_per_100g, carbs
@@ -1038,7 +1130,7 @@ async def _handle_session_text(
                 database, session.user_id, message, entry, restore_keyboard=True
             )
         elif session.state == SessionState.WAIT_SAVE_FAVORITE:
-            if text == "Yes":
+            if text == SAVE_FAVORITE:
                 await _call(
                     database.save_session_as_favorite,
                     session.user_id,
@@ -1046,14 +1138,14 @@ async def _handle_session_text(
                     now,
                 )
                 await message.reply_text(
-                    "Product saved as a favorite.", reply_markup=MAIN_KEYBOARD
+                    "Сохранено в избранное.", reply_markup=MAIN_KEYBOARD
                 )
-            elif text == "No":
+            elif text == DO_NOT_SAVE:
                 await _call(database.clear_session, session.user_id, session.chat_id)
-                await message.reply_text("Done.", reply_markup=MAIN_KEYBOARD)
+                await message.reply_text("Готово.", reply_markup=MAIN_KEYBOARD)
             else:
                 await message.reply_text(
-                    "Choose Yes or No.",
+                    f"Нажмите «{SAVE_FAVORITE}» или «{DO_NOT_SAVE}».",
                     reply_markup=FAVORITE_DECISION_KEYBOARD,
                 )
         elif session.state == SessionState.WAIT_FAVORITE_SEARCH:
@@ -1062,22 +1154,19 @@ async def _handle_session_text(
             favorites = matches[:20]
             if not favorites:
                 await message.reply_text(
-                    "No matching favorite foods found. Try another name or add a new food.",
+                    "В избранном ничего не нашлось. Попробуйте другое название или "
+                    "добавьте новую еду.",
                     reply_markup=InlineKeyboardMarkup(
                         [
                             [
                                 InlineKeyboardButton(
-                                    "Search again", callback_data="menu:search"
+                                    "Искать ещё", callback_data="menu:search"
                                 ),
                                 InlineKeyboardButton(
-                                    "Browse favorites", callback_data="fav:list:0"
+                                    "Всё избранное", callback_data="fav:list:0"
                                 ),
                             ],
-                            [
-                                InlineKeyboardButton(
-                                    "Add food", callback_data="menu:add"
-                                )
-                            ],
+                            [InlineKeyboardButton(ADD_FOOD, callback_data="menu:add")],
                         ]
                     ),
                 )
@@ -1095,29 +1184,32 @@ async def _handle_session_text(
                     + [
                         [
                             InlineKeyboardButton(
-                                "Search again", callback_data="menu:search"
+                                "Искать ещё", callback_data="menu:search"
                             ),
                             InlineKeyboardButton(
-                                "Browse favorites", callback_data="fav:list:0"
+                                "Всё избранное", callback_data="fav:list:0"
                             ),
                         ]
                     ]
                 )
                 label = (
-                    "Select a favorite product (first 20 matches):"
+                    "Выберите еду (первые 20 совпадений):"
                     if len(matches) > 20
-                    else "Select a favorite product:"
+                    else "Выберите еду:"
                 )
                 await message.reply_text(label, reply_markup=keyboard)
             await message.reply_text(
-                "Favorites — search or choose a food above.", reply_markup=MAIN_KEYBOARD
+                "Выберите еду из списка выше или найдите другую."
+                if favorites
+                else MENU_PROMPT,
+                reply_markup=MAIN_KEYBOARD,
             )
             await _call(database.clear_session, session.user_id, session.chat_id)
         elif session.state in {
             SessionState.WAIT_FAVORITE_GRAMS,
             SessionState.WAIT_FAVORITE_SERVINGS,
         }:
-            if text == "Enter Manually" and session.draft_name is not None:
+            if text == ENTER_MANUALLY and session.draft_name is not None:
                 await _advance_with_prompt(
                     database,
                     session,
@@ -1145,7 +1237,7 @@ async def _handle_session_text(
         elif session.state == SessionState.WAIT_RECENT_GRAMS:
             amount = (
                 None
-                if text == "Same as last time"
+                if text == SAME_AS_LAST_TIME
                 else _parse_entry_amount(session, text)
             )
             entry = await _call(
@@ -1159,15 +1251,15 @@ async def _handle_session_text(
                 database, session.user_id, message, entry, restore_keyboard=True
             )
         elif session.state == SessionState.WAIT_GOAL:
-            changes = None if text == "Remove" else parse_goals(text)
+            changes = None if text == REMOVE_GOALS else parse_goals(text)
             goals = await _call(database.complete_goals_session, session, changes, now)
             summary = goals_summary(goals)
             await message.reply_text(
-                f"Goals set: {summary}." if summary else "Goals removed.",
+                f"Цели сохранены: {summary}." if summary else "Целей больше нет.",
                 reply_markup=MAIN_KEYBOARD,
             )
         elif session.state == SessionState.WAIT_REMINDER_TIME:
-            minute = None if text == "Off" else parse_reminder_time(text)
+            minute = None if text == REMINDER_OFF else parse_reminder_time(text)
             settings = await _call(
                 database.complete_reminder_session, session, minute, now
             )
@@ -1184,8 +1276,8 @@ async def _handle_session_text(
                 now,
             )
             await message.reply_text(
-                f"Serving updated to {amount_text(entry.nutrition)} "
-                f"({entry.nutrition.calories:.0f} kcal).",
+                f"Количество изменено: {amount_text(entry.nutrition)} "
+                f"({entry.nutrition.calories:.0f} ккал).",
                 reply_markup=MAIN_KEYBOARD,
             )
         elif session.state == SessionState.WAIT_ENTRY_NAME:
@@ -1193,15 +1285,14 @@ async def _handle_session_text(
                 database.update_entry_name,
                 session.user_id,
                 session.chat_id,
-                text,
+                _typed_food_name(text),
                 now,
             )
             await message.reply_text(
-                f"Food entry renamed to {entry.name}.", reply_markup=MAIN_KEYBOARD
+                f"Новое название: {entry.name}.", reply_markup=MAIN_KEYBOARD
             )
         elif session.state == SessionState.WAIT_ENTRY_AMENDMENT:
-            nutrient = session.selected_nutrient or "value"
-            value = parse_nutrient_value(text, nutrient.title())
+            value = parse_nutrient_value(text, session.selected_nutrient or "Число")
             entry = await _call(
                 database.update_entry_field,
                 session.user_id,
@@ -1210,7 +1301,7 @@ async def _handle_session_text(
                 now,
             )
             await message.reply_text(
-                "Food entry updated.",
+                "Запись изменена.",
                 reply_markup=MAIN_KEYBOARD,
             )
         elif session.state == SessionState.WAIT_FAVORITE_TO_SERVING:
@@ -1223,7 +1314,7 @@ async def _handle_session_text(
                 now,
             )
             await message.reply_text(
-                "Favorite converted to a serving.",
+                "Теперь эта еда считается порциями.",
                 reply_markup=MAIN_KEYBOARD,
             )
         elif session.state == SessionState.WAIT_WEIGHT:
@@ -1274,7 +1365,9 @@ async def _handle_session_text(
                 eaten_at,
                 now,
             )
-            await message.reply_text("Entry time updated.", reply_markup=MAIN_KEYBOARD)
+            await message.reply_text(
+                "Время записи изменено.", reply_markup=MAIN_KEYBOARD
+            )
         elif session.state == SessionState.WAIT_FAVORITE_AMENDMENT:
             if session.selected_nutrient not in {
                 "calories",
@@ -1285,7 +1378,7 @@ async def _handle_session_text(
                 raise StateConflict("Favorite amendment context is incomplete")
             # Unit-specific limits are enforced by the database against the
             # favorite's own unit (per 100g or per serving).
-            value = parse_nutrient_value(text, session.selected_nutrient.title())
+            value = parse_nutrient_value(text, session.selected_nutrient)
             await _call(
                 database.complete_favorite_amendment,
                 session.user_id,
@@ -1293,9 +1386,7 @@ async def _handle_session_text(
                 value,
                 now,
             )
-            await message.reply_text(
-                "Favorite product updated.", reply_markup=MAIN_KEYBOARD
-            )
+            await message.reply_text("Избранное изменено.", reply_markup=MAIN_KEYBOARD)
         else:
             raise StateConflict("Unknown workflow state")
         if session.state != SessionState.WAIT_WEIGHT_EDIT:
@@ -1312,9 +1403,18 @@ async def _handle_session_text(
     except (StateConflict, NotFound):
         await _call(database.clear_session, session.user_id, session.chat_id)
         await message.reply_text(
-            "That workflow is no longer available. Please start again.",
+            "Этот ввод больше не действует. Начните заново.",
             reply_markup=MAIN_KEYBOARD,
         )
+
+
+def _typed_food_name(text: str) -> str:
+    """A food name; a button of another keyboard still on screen is not one."""
+    if text in BUTTON_LABELS:
+        raise ValidationError(
+            f"«{text}» — это кнопка. Введите название еды или нажмите «{CANCEL}»."
+        )
+    return normalize_food_name(text)
 
 
 def _parse_draft_macro(session: Session, text: str, label: str) -> float:
@@ -1427,12 +1527,7 @@ async def _day_totals_text(
     stats = await _call(database.stats, user_id, bounds.start_utc, bounds.end_utc)
     if stats.entry_count == 0:
         return None
-    if day == today:
-        title = "Today's totals"
-    elif day == today - timedelta(days=1):
-        title = "Yesterday's totals"
-    else:
-        title = f"Totals for {day.isoformat()}"
+    title = f"Итого за {relative_day(day, today)}"
     goals = await _call(database.get_goals, user_id) if day == today else None
     return stats_totals_text(
         title, stats, None if goals is None else goals.calories, goals
@@ -1452,9 +1547,7 @@ async def _show_daily_stats(
     timezone_name = await _call(database.get_timezone, user_id)
     if timezone_name is None:
         if update.effective_message is not None:
-            await update.effective_message.reply_text(
-                "Set your timezone first with /updatetimezone."
-            )
+            await update.effective_message.reply_text(SET_TIMEZONE_FIRST)
         return
     today = local_date(database.now_epoch(), timezone_name)
     if period == Period.MONTH:
@@ -1462,14 +1555,12 @@ async def _show_daily_stats(
         bounds = month_bounds(year, month_number, timezone_name)
         shown_month = date(year, month_number, 1)
         prefix = f"stats:month:{shown_month:%Y-%m}"
-        title = f"{shown_month:%B %Y}, logged days"
-        empty_label = f"{shown_month:%B %Y}"
+        title = month_title(shown_month)
     else:
         bounds = period_bounds(period, timezone_name)
         shown_month = None
         prefix = "stats:week"
-        title = "Last 7 days, logged days"
-        empty_label = "week"
+        title = "Последние 7 дней"
     page = await _call(
         database.daily_breakdown,
         user_id,
@@ -1491,10 +1582,13 @@ async def _show_daily_stats(
         )
     rows: list[list[InlineKeyboardButton]] = []
     if not page.items:
-        text = f"No food entries found for {empty_label}."
+        text = f"{title}: записей нет."
     else:
         blocks = "\n\n".join(day_stats_block(day) for day in page.items)
-        text = f"{title}:\n\nTap a day below to open its diary.\n\n{blocks}"
+        text = (
+            f"{title}, дни с записями:\n\nНажмите день ниже, чтобы открыть его "
+            f"дневник.\n\n{blocks}"
+        )
         rows.extend(stats_day_rows(page.items))
         navigation = navigation_row(page, prefix, STATS_PAGE_SIZE)
         if navigation:
@@ -1526,9 +1620,7 @@ async def _show_entries(
     timezone_name = await _call(database.get_timezone, user_id)
     if timezone_name is None:
         if update.effective_message is not None:
-            await update.effective_message.reply_text(
-                "Set your timezone first with /updatetimezone."
-            )
+            await update.effective_message.reply_text(SET_TIMEZONE_FIRST)
         return
     today = local_date(database.now_epoch(), timezone_name)
     oldest = min(EARLIEST_DIARY_DATE, today)
@@ -1554,17 +1646,19 @@ async def _show_entries(
         )
     list_prefix = "entry:list" if is_today else f"entry:list:{shown_day.isoformat()}"
     view_suffix = "" if is_today else f":{shown_day.isoformat()}"
-    day_label = "today" if is_today else shown_day.isoformat()
+    day_label = relative_day(shown_day, today)
     rows: list[list[InlineKeyboardButton]] = []
     if not page.items:
-        text = f"No food entries found for {day_label}. Tap Add food to log a meal for today."
-        rows.append([InlineKeyboardButton("Add food", callback_data="menu:add")])
+        text = (
+            f"Записей за {day_label} нет. Чтобы записать еду на сегодня, нажмите "
+            f"«{ADD_FOOD}»."
+        )
+        rows.append([InlineKeyboardButton(ADD_FOOD, callback_data="menu:add")])
     else:
         totals = await _day_totals_text(
             database, user_id, timezone_name, shown_day, today
         )
-        title = "Today's food entries" if is_today else f"Entries for {day_label}"
-        text = f"{totals}\n\n{title}:"
+        text = f"{totals}\n\nЗаписи за {day_label}:"
         rows = [
             [
                 InlineKeyboardButton(
@@ -1602,11 +1696,14 @@ async def _show_favorites(
     if not page.items and offset > 0:
         page = await _call(database.page_favorites, user_id, 0, PAGE_SIZE)
     if not page.items:
-        text = "No favorite foods yet. Log a food, then tap Save as favorite on its receipt."
+        text = (
+            "В избранном пока пусто. Запишите еду и нажмите «В избранное» под "
+            "сообщением о записи."
+        )
         keyboard = InlineKeyboardMarkup(
             [
-                [InlineKeyboardButton("Add food", callback_data="menu:add")],
-                [InlineKeyboardButton("Search favorites", callback_data="menu:search")],
+                [InlineKeyboardButton(ADD_FOOD, callback_data="menu:add")],
+                [InlineKeyboardButton(SEARCH_FAVORITES, callback_data="menu:search")],
             ]
         )
     else:
@@ -1623,9 +1720,9 @@ async def _show_favorites(
         if navigation:
             rows.append(navigation)
         rows.append(
-            [InlineKeyboardButton("Search favorites", callback_data="menu:search")]
+            [InlineKeyboardButton(SEARCH_FAVORITES, callback_data="menu:search")]
         )
-        text, keyboard = "Your favorite foods:", InlineKeyboardMarkup(rows)
+        text, keyboard = "Избранное:", InlineKeyboardMarkup(rows)
     if edit and update.callback_query is not None:
         await _edit(update.callback_query, text, reply_markup=keyboard)
     elif update.effective_message is not None:
@@ -1641,9 +1738,9 @@ async def _show_recent(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     templates = await _call(database.recent_entry_templates, user_id, 10)
     if not templates:
         await message.reply_text(
-            "No recent foods yet. Log a food first.",
+            "Здесь появится недавно записанная еда.",
             reply_markup=InlineKeyboardMarkup(
-                [[InlineKeyboardButton("Add food", callback_data="menu:add")]]
+                [[InlineKeyboardButton(ADD_FOOD, callback_data="menu:add")]]
             ),
         )
         return
@@ -1658,9 +1755,7 @@ async def _show_recent(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             for entry in templates
         ]
     )
-    await message.reply_text(
-        "Select a recent food to log again:", reply_markup=keyboard
-    )
+    await message.reply_text("Что записать ещё раз?", reply_markup=keyboard)
 
 
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1675,7 +1770,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     action = parse_callback(query.data or "")
     if action is None:
-        await _edit(query, "This action is invalid or has expired.")
+        await _edit(query, ACTION_EXPIRED)
         return
 
     user_id, chat_id = _identity(update)
@@ -1689,7 +1784,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         has_timezone = await _call(database.get_timezone, user_id) is not None
         prompt, markup = session_prompt(active_session, has_timezone)
         await query.message.reply_text(
-            f"Finish the current input first, or choose Cancel.\n\n{prompt}",
+            f"Сначала завершите текущий ввод или нажмите «{CANCEL}».\n\n{prompt}",
             reply_markup=markup,
         )
         await _mark_prompt_delivered(database, active_session)
@@ -1709,7 +1804,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if action.kind == "cancel":
             timezone_name = await _call(database.get_timezone, user_id)
             if timezone_name is None:
-                await _edit(query, "Timezone setup is required.")
+                await _edit(query, "Сначала укажите часовой пояс.")
                 await _start_with_prompt(
                     database,
                     user_id,
@@ -1734,19 +1829,17 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 SessionState.WAIT_WEIGHT,
                 SessionState.WAIT_WEIGHT_EDIT,
             }:
-                await _edit(query, "This prompt has expired.")
+                await _edit(query, "Этот вопрос устарел.")
             else:
                 await _call(database.clear_session, user_id, chat_id)
-                await _edit(query, "Cancelled.")
-                await query.message.reply_text(
-                    "Select an option:", reply_markup=MAIN_KEYBOARD
-                )
+                await _edit(query, "Отменено.")
+                await query.message.reply_text(MENU_PROMPT, reply_markup=MAIN_KEYBOARD)
                 await _return_to_item(
                     Turn(database, user_id, chat_id, query.message, None, False),
                     active_session,
                 )
         elif action.kind == "dismiss":
-            await _edit(query, "No changes made.")
+            await _edit(query, "Ничего не изменено.")
         elif action.kind in {"menu_add", "menu_search"}:
             has_timezone = await _call(database.get_timezone, user_id) is not None
             state = (
@@ -1771,9 +1864,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             )
         elif action.kind in {"menu_progress", "menu_settings"}:
             await query.message.reply_text(
-                "Progress — food statistics and weight:"
+                STATISTICS_PROMPT
                 if action.kind == "menu_progress"
-                else "Settings — goals, reminders, timezone, Apple Health and data export:",
+                else SETTINGS_PROMPT,
                 reply_markup=STATS_KEYBOARD
                 if action.kind == "menu_progress"
                 else SETTINGS_KEYBOARD,
@@ -1788,12 +1881,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             if record is None:
                 await _edit(
                     query,
-                    "This measurement is no longer available.",
+                    "Этого измерения больше нет.",
                     reply_markup=InlineKeyboardMarkup(
                         [
                             [
                                 InlineKeyboardButton(
-                                    "Back to progress", callback_data="menu:progress"
+                                    "К статистике", callback_data="menu:progress"
                                 )
                             ]
                         ]
@@ -1804,13 +1897,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 summary = await _weight_summary(database, user_id)
                 await _edit(
                     query,
-                    "Weight measurement removed.\n\n"
-                    + (summary or "No weight measurements yet."),
+                    "Измерение удалено.\n\n" + (summary or "Измерений пока нет."),
                     reply_markup=InlineKeyboardMarkup(
                         [
                             [
                                 InlineKeyboardButton(
-                                    "Back to progress", callback_data="menu:progress"
+                                    "К статистике", callback_data="menu:progress"
                                 )
                             ]
                         ]
@@ -1823,7 +1915,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             else:
                 timezone_name = await _call(database.get_timezone, user_id)
                 measured_on = local_date(record.measured_at_utc, timezone_name or "UTC")
-                prompt = f"Correct the measurement from {measured_on:%d %b %Y}.\nCurrently {record.weight_kg:.1f} kg.\n\nEnter the corrected weight in kg:"
+                prompt = (
+                    f"Измерение за {day_text(measured_on)}: "
+                    f"{kg_text(record.weight_kg)}.\n\n{WEIGHT_EDIT_PROMPT}"
+                )
                 await _start_with_prompt(
                     database,
                     user_id,
@@ -1855,7 +1950,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         elif action.kind == "stats_day":
             timezone_name = await _call(database.get_timezone, user_id)
             if timezone_name is None:
-                await _edit(query, "Set your timezone first with /updatetimezone.")
+                await _edit(query, SET_TIMEZONE_FIRST)
             else:
                 yesterday = local_date(database.now_epoch(), timezone_name) - timedelta(
                     days=1
@@ -1895,8 +1990,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             )
             await _edit(
                 query,
-                f"Editing the amount for {entry.name or 'Unnamed food'} "
-                f"(currently {amount_text(entry.nutrition)}).",
+                f"Меняем количество: {entry.name or UNNAMED_FOOD}, "
+                f"сейчас {amount_text(entry.nutrition)}.",
             )
             await query.message.reply_text(
                 ENTRY_SERVINGS_PROMPT if serving_based else ENTRY_GRAMS_PROMPT,
@@ -1917,7 +2012,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 return_offset=action.offset,
                 prompt_pending=True,
             )
-            await _edit(query, f"Renaming {entry.name or 'Unnamed food'}.")
+            await _edit(query, f"Меняем название: {entry.name or UNNAMED_FOOD}.")
             await query.message.reply_text(
                 ENTRY_NAME_PROMPT, reply_markup=CANCEL_KEYBOARD
             )
@@ -1945,7 +2040,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 prompt_pending=True,
             )
             await _edit(
-                query, f"Editing {action.nutrient} for {entry.name or 'Unnamed food'}."
+                query,
+                f"Меняем {NUTRIENT_LABELS[action.nutrient].lower()}: "
+                f"{entry.name or UNNAMED_FOOD}.",
             )
             await query.message.reply_text(
                 started.prompt_text,
@@ -1958,9 +2055,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             )
             await query.message.reply_text(
                 (
-                    f"{favorite.name} saved as a favorite."
+                    f"«{favorite.name}» теперь в избранном."
                     if created
-                    else f"Favorite {favorite.name} updated with these values."
+                    else f"«{favorite.name}» в избранном: значения обновлены."
                 ),
                 reply_markup=MAIN_KEYBOARD,
             )
@@ -1978,7 +2075,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 return_offset=action.offset,
                 prompt_pending=True,
             )
-            await _edit(query, f"Editing time for {entry.name or 'Unnamed food'}.")
+            await _edit(query, f"Меняем время: {entry.name or UNNAMED_FOOD}.")
             await query.message.reply_text(
                 ENTRY_TIME_PROMPT, reply_markup=CANCEL_KEYBOARD
             )
@@ -1999,16 +2096,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 draft_unit=UNIT_SERVING if serving_based else UNIT_100G,
                 prompt_pending=True,
             )
-            name = entry.name or "Unnamed food"
-            await _edit(query, f"Selected: {name}")
-            amount = (
-                "the number of servings"
-                if serving_based
-                else "the serving weight in grams"
-            )
+            name = entry.name or UNNAMED_FOOD
+            await _edit(query, f"Выбрано: {name}")
+            amount = "количество порций" if serving_based else "вес в граммах"
             await query.message.reply_text(
-                f"Enter {amount} for {name}, or choose "
-                f"Same as last time ({amount_text(entry.nutrition)}):",
+                f"{name}: введите {amount} или нажмите "
+                f"«{SAME_AS_LAST_TIME}» ({amount_text(entry.nutrition)}):",
                 reply_markup=REPEAT_KEYBOARD,
             )
             await _mark_prompt_delivered(database, started)
@@ -2020,7 +2113,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 [
                     [
                         InlineKeyboardButton(
-                            "Delete",
+                            "Удалить",
                             callback_data=contextual(
                                 f"entry:dc:{entry.entry_id}:{database.now_epoch()}",
                                 action.offset,
@@ -2028,7 +2121,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                             ),
                         ),
                         InlineKeyboardButton(
-                            "Keep",
+                            "Оставить",
                             callback_data=contextual(
                                 f"entry:view:{entry.entry_id}",
                                 action.offset,
@@ -2040,7 +2133,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             )
             await _edit(
                 query,
-                f"Delete {entry.name or 'this food'} · {amount_text(entry.nutrition)}?",
+                f"Удалить запись: {entry.name or UNNAMED_FOOD} · "
+                f"{amount_text(entry.nutrition)}?",
                 reply_markup=keyboard,
             )
         elif (
@@ -2050,14 +2144,14 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             if confirmation_expired(action, database.now_epoch()):
                 await _edit(
                     query,
-                    "Undo is no longer available. Open the entry to edit or delete it."
+                    "Отменить уже нельзя. Откройте запись, чтобы изменить или удалить её."
                     if action.kind == "entry_undo"
-                    else "This delete confirmation has expired. Open the entry to try again.",
+                    else "Подтверждение устарело. Откройте запись и попробуйте снова.",
                     reply_markup=InlineKeyboardMarkup(
                         [
                             [
                                 InlineKeyboardButton(
-                                    "Open entry",
+                                    "Открыть запись",
                                     callback_data=contextual(
                                         f"entry:view:{action.record_id}",
                                         action.offset,
@@ -2071,11 +2165,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 return
             try:
                 await _call(database.delete_entry, user_id, action.record_id)
-                text = "Food entry deleted."
+                text = "Запись удалена."
             except NotFound:
                 # A repeated tap, or the entry was deleted elsewhere: the
                 # outcome the user asked for already holds.
-                text = "This food entry was already deleted."
+                text = "Эта запись уже удалена."
             await _edit(
                 query,
                 text,
@@ -2083,7 +2177,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     [
                         [
                             InlineKeyboardButton(
-                                "Back to diary",
+                                "К дневнику",
                                 callback_data=(
                                     f"entry:list:{action.day.isoformat()}:{action.offset}"
                                     if action.day
@@ -2121,16 +2215,15 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 return_offset=action.offset,
                 prompt_pending=True,
             )
-            await _edit(query, f"Selected favorite: {favorite.name}")
+            await _edit(query, f"Выбрано: {favorite.name}")
             if serving_based:
                 await query.message.reply_text(
-                    f"Enter the number of servings of {favorite.name}, "
-                    "for example 1 or 0.5:",
+                    f"{favorite.name}: введите количество порций, например 1 или 0,5:",
                     reply_markup=SERVINGS_KEYBOARD,
                 )
             else:
                 await query.message.reply_text(
-                    f"Enter the serving weight in grams for {favorite.name}:",
+                    f"{favorite.name}: сколько съедено, в граммах?",
                     reply_markup=CANCEL_KEYBOARD,
                 )
             await _mark_prompt_delivered(database, started)
@@ -2139,7 +2232,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             if favorite is None:
                 raise NotFound("Favorite not found")
             if favorite.unit == UNIT_SERVING:
-                await _edit(query, "This favorite is already serving-based.")
+                await _edit(query, "Эта еда уже считается порциями.")
             else:
                 started = await _call(
                     database.start_session,
@@ -2150,7 +2243,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     return_offset=action.offset,
                     prompt_pending=True,
                 )
-                await _edit(query, f"Converting {favorite.name} to a serving.")
+                await _edit(query, f"Переводим в порции: {favorite.name}.")
                 await query.message.reply_text(
                     FAVORITE_TO_SERVING_PROMPT, reply_markup=CANCEL_KEYBOARD
                 )
@@ -2163,14 +2256,14 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 [
                     [
                         InlineKeyboardButton(
-                            "Calories",
+                            NUTRIENT_LABELS["calories"],
                             callback_data=contextual(
                                 f"fav:field:{favorite.favorite_id}:calories",
                                 action.offset,
                             ),
                         ),
                         InlineKeyboardButton(
-                            "Protein",
+                            NUTRIENT_LABELS["protein"],
                             callback_data=contextual(
                                 f"fav:field:{favorite.favorite_id}:protein",
                                 action.offset,
@@ -2179,13 +2272,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     ],
                     [
                         InlineKeyboardButton(
-                            "Fat",
+                            NUTRIENT_LABELS["fat"],
                             callback_data=contextual(
                                 f"fav:field:{favorite.favorite_id}:fat", action.offset
                             ),
                         ),
                         InlineKeyboardButton(
-                            "Carbs",
+                            NUTRIENT_LABELS["carbs"],
                             callback_data=contextual(
                                 f"fav:field:{favorite.favorite_id}:carbs", action.offset
                             ),
@@ -2193,7 +2286,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     ],
                     [
                         InlineKeyboardButton(
-                            "Back to favorite",
+                            "Назад",
                             callback_data=contextual(
                                 f"fav:view:{favorite.favorite_id}", action.offset
                             ),
@@ -2203,7 +2296,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             )
             await _edit(
                 query,
-                favorite_details(favorite) + "\n\nChoose a nutrient to edit:",
+                favorite_details(favorite) + "\n\nЧто изменить?",
                 reply_markup=keyboard,
             )
         elif (
@@ -2225,7 +2318,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 prompt_text=nutrient_edit_prompt(favorite, action.nutrient),
                 prompt_pending=True,
             )
-            await _edit(query, f"Editing {action.nutrient} for {favorite.name}.")
+            await _edit(
+                query,
+                f"Меняем {NUTRIENT_LABELS[action.nutrient].lower()}: {favorite.name}.",
+            )
             await query.message.reply_text(
                 started.prompt_text,
                 reply_markup=CANCEL_KEYBOARD,
@@ -2239,14 +2335,14 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 [
                     [
                         InlineKeyboardButton(
-                            "Delete",
+                            "Удалить",
                             callback_data=contextual(
                                 f"fav:delete-confirm:{favorite.favorite_id}:{database.now_epoch()}",
                                 action.offset,
                             ),
                         ),
                         InlineKeyboardButton(
-                            "Keep",
+                            "Оставить",
                             callback_data=contextual(
                                 f"fav:view:{favorite.favorite_id}", action.offset
                             ),
@@ -2255,18 +2351,18 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 ]
             )
             await _edit(
-                query, f"Delete favorite {favorite.name}?", reply_markup=keyboard
+                query, f"Удалить из избранного: {favorite.name}?", reply_markup=keyboard
             )
         elif action.kind == "favorite_delete_confirm" and action.record_id is not None:
             if confirmation_expired(action, database.now_epoch()):
                 await _edit(
                     query,
-                    "This delete confirmation has expired. Open the favorite to try again.",
+                    "Подтверждение устарело. Откройте карточку и попробуйте снова.",
                     reply_markup=InlineKeyboardMarkup(
                         [
                             [
                                 InlineKeyboardButton(
-                                    "Open favorite",
+                                    "Открыть карточку",
                                     callback_data=contextual(
                                         f"fav:view:{action.record_id}", action.offset
                                     ),
@@ -2278,9 +2374,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 return
             try:
                 await _call(database.delete_favorite, user_id, action.record_id)
-                text = "Favorite product deleted."
+                text = "Удалено из избранного."
             except NotFound:
-                text = "This favorite product was already deleted."
+                text = "В избранном этого уже нет."
             await _edit(
                 query,
                 text,
@@ -2288,7 +2384,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     [
                         [
                             InlineKeyboardButton(
-                                "Back to favorites",
+                                "К избранному",
                                 callback_data=f"fav:list:{action.offset}",
                             )
                         ]
@@ -2296,9 +2392,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 ),
             )
         else:
-            await _edit(query, "This action is invalid or has expired.")
+            await _edit(query, ACTION_EXPIRED)
     except (NotFound, StateConflict):
-        await _edit(query, "This item is unavailable or belongs to another user.")
+        await _edit(query, "Запись не найдена: возможно, она уже удалена.")
     except ValidationError as exc:
         await _edit(query, str(exc))
 
@@ -2309,11 +2405,11 @@ async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     if turn.session is None:
         await turn.message.reply_text(
-            "Unknown command. Use /start or choose an option from the keyboard.",
+            "Неизвестная команда. Отправьте /start или выберите действие на клавиатуре.",
             reply_markup=MAIN_KEYBOARD,
         )
         return
-    await _reprompt(turn, "Unknown command.")
+    await _reprompt(turn, "Неизвестная команда.")
 
 
 async def handle_non_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2321,11 +2417,9 @@ async def handle_non_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if turn is None:
         return
     if turn.session is None:
-        await turn.message.reply_text(
-            "Choose a text command from the keyboard.", reply_markup=MAIN_KEYBOARD
-        )
+        await turn.message.reply_text(NON_TEXT_HINT, reply_markup=MAIN_KEYBOARD)
         return
-    await _reprompt(turn, "Please send a text value.")
+    await _reprompt(turn, "Отправьте ответ текстом.")
 
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2336,7 +2430,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if (
         analyzer is None
         or update.effective_user is None
-        or update.effective_user.id != ADMIN_USER_ID
+        or not _may_use_ai(context, update.effective_user.id)
     ):
         await handle_non_text(update, context)
         return
@@ -2344,7 +2438,9 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if turn is None:
         return
     if turn.session is not None:
-        await _reprompt(turn, "Finish or cancel the current input before a photo.")
+        await _reprompt(
+            turn, "Сначала завершите или отмените текущий ввод, затем отправляйте фото."
+        )
         return
     database = turn.database
     if await _call(database.get_timezone, turn.user_id) is None:
@@ -2392,12 +2488,6 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         if album is not None:
             albums.pop(album_key, None)
         raise
-    message_date = getattr(message, "date", None)
-    event_epoch = (
-        int(message_date.timestamp())
-        if message_date is not None
-        else database.now_epoch()
-    )
     # The Claude call takes up to minutes; run it off the single update lane.
     _start_photo_task(
         context.application,
@@ -2409,7 +2499,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             status,
             turn.user_id,
             turn.chat_id,
-            event_epoch,
+            _sent_at(message),
             None if album is None else (albums, album_key, album),
         ),
         name=f"photo-{message.message_id}",
@@ -2450,6 +2540,9 @@ PHOTO_REMOVE_EXPIRED_TEXT = (
     "Убрать отсюда можно в течение 15 минут. Откройте запись кнопкой слева — "
     "там её можно удалить."
 )
+PHOTO_SAVE_FAILED_TEXT = (
+    "Не удалось записать, в дневник ничего не попало. Нажмите «Записать» ещё раз."
+)
 PHOTO_BUSY_TEXT = "Пересчитываю с учётом исправления — подождите."
 PHOTO_ALBUM_FULL_TEXT = (
     "Это фото не поместилось в общий запрос альбома — отправьте его отдельно."
@@ -2484,7 +2577,7 @@ _REPLY_KEYBOARD_LABELS = frozenset(
     )
     for row in markup.keyboard
     for button in row
-)
+).union(BUTTON_LABELS)
 # Menu words in any letter case (with the older labels handle_text still
 # accepts) are never a meal description, so a slip such as «diary» gets the
 # usual hint instead of a request to Claude.
@@ -2532,6 +2625,26 @@ def _wording(proposal: PhotoProposal) -> _Wording:
 
 def _photo_store(application: Any) -> PhotoProposalStore:
     return application.bot_data.setdefault("photo_proposals", PhotoProposalStore())
+
+
+def _sent_at(message: Any) -> int:
+    """When the owner sent a message, which may be well before it is handled."""
+    sent = getattr(message, "date", None)
+    return Database.now_epoch() if sent is None else int(sent.timestamp())
+
+
+def _local_time(epoch: int, timezone_name: Optional[str]) -> Optional[datetime]:
+    return None if timezone_name is None else local_datetime(epoch, timezone_name)
+
+
+def _logged_at(
+    analysis: PhotoAnalysis, local_now: Optional[datetime], fallback: int
+) -> int:
+    """The time to log: the one his words name, else ``fallback``."""
+    if analysis.eaten_at is None or local_now is None:
+        return fallback
+    local = datetime.fromisoformat(analysis.eaten_at)
+    return int(local.replace(tzinfo=local_now.tzinfo).timestamp())
 
 
 @dataclass
@@ -2701,7 +2814,9 @@ async def _show_proposal(
     shown = await _photo_post(
         status,
         anchor,
-        proposal_text(proposal.analysis, prefix),
+        proposal_text(
+            proposal.analysis, prefix, proposal.meal_time(Database.now_epoch())
+        ),
         proposal_keyboard(proposal.key),
     )
     proposal.show_in(shown)
@@ -2798,7 +2913,11 @@ async def _propose(
         try:
             images, caption, message_ids = await inputs()
             owner_foods = await _owner_foods(database, user_id)
-            analysis = await analyzer.analyze(images, caption, owner_foods=owner_foods)
+            timezone_name = await _call(database.get_timezone, user_id)
+            local_now = _local_time(event_epoch, timezone_name)
+            analysis = await analyzer.analyze(
+                images, caption, owner_foods=owner_foods, local_now=local_now
+            )
         except (TelegramError, PhotoUnavailable):
             logger.warning("Food analysis failed user_id=%s", user_id, exc_info=True)
             await _photo_report(status, message, wording.failed)
@@ -2814,11 +2933,13 @@ async def _propose(
             chat_id=chat_id,
             images=images,
             caption=caption,
-            eaten_at_utc=event_epoch,
+            eaten_at_utc=_logged_at(analysis, local_now, event_epoch),
             analysis=analysis,
             owner_foods=owner_foods,
             photo_ids=message_ids,
             from_text=from_text,
+            sent_at_utc=event_epoch,
+            timezone_name=timezone_name,
         )
         await _show_proposal(store, proposal, status, message)
     except asyncio.CancelledError:
@@ -2842,7 +2963,7 @@ async def _propose_from_words(
     )
     if (
         analyzer is None
-        or turn.user_id != ADMIN_USER_ID
+        or not _may_use_ai(context, turn.user_id)
         or text.casefold() in _MENU_WORDS
         or sum(char.isalpha() for char in text) < MIN_DESCRIPTION_LETTERS
     ):
@@ -2857,12 +2978,6 @@ async def _propose_from_words(
         await message.reply_text(TEXT_TOO_LONG_TEXT, reply_markup=MAIN_KEYBOARD)
         return True
     status = await message.reply_text("Считаю калории…")
-    message_date = getattr(message, "date", None)
-    event_epoch = (
-        int(message_date.timestamp())
-        if message_date is not None
-        else turn.database.now_epoch()
-    )
     _start_photo_task(
         context.application,
         _propose_from_text(
@@ -2874,7 +2989,7 @@ async def _propose_from_words(
             status,
             turn.user_id,
             turn.chat_id,
-            event_epoch,
+            _sent_at(message),
         ),
         name=f"text-{message.message_id}",
     )
@@ -2890,6 +3005,8 @@ async def _revise_photo_proposal(
 ) -> None:
     """Background task: re-run the analysis with the owner's corrections."""
     try:
+        # «Вчера» in a reply is counted from the reply, not from the photo.
+        local_now = _local_time(_sent_at(anchor), proposal.timezone_name)
         try:
             analysis = await analyzer.analyze(
                 proposal.images,
@@ -2897,6 +3014,7 @@ async def _revise_photo_proposal(
                 owner_foods=proposal.owner_foods,
                 previous=proposal.analysis,
                 corrections=tuple(proposal.corrections),
+                local_now=local_now,
             )
         except Exception:
             logger.warning(
@@ -2922,6 +3040,9 @@ async def _revise_photo_proposal(
             )
         else:
             proposal.analysis = analysis
+            proposal.eaten_at_utc = _logged_at(
+                analysis, local_now, proposal.eaten_at_utc
+            )
             await _show_proposal(store, proposal, status, anchor)
     except asyncio.CancelledError:
         await _photo_report(status, anchor, _wording(proposal).restart)
@@ -2943,7 +3064,7 @@ async def _handle_photo_correction(
     reply_to = getattr(turn.message, "reply_to_message", None)
     if (
         reply_to is None
-        or turn.user_id != ADMIN_USER_ID
+        or not _may_use_ai(context, turn.user_id)
         or context.application.bot_data.get("photo_analyzer") is None
         or not text
         or text in _REPLY_KEYBOARD_LABELS
@@ -3040,39 +3161,29 @@ async def handle_photo_callback(
         # Saving the rest would quietly leave out a food the owner ate.
         await _answer(query, missing_weight_alert(missing), show_alert=True)
         return
-    # Close before the first await so a double tap cannot log twice.
-    proposal.close(SAVED)
-    await _answer(query)
+    # Mark it saved before the first await so a double tap cannot log twice, but
+    # keep the photos: if saving fails, it is open for corrections again.
+    proposal.state = SAVED
     database = _db(context)
     analysis = proposal.analysis
-    entries = [
-        await _call(
-            database.add_entry if food.servings is None else database.add_serving_entry,
+    try:
+        entries, weight = await _call(
+            database.log_meal,
             user_id,
             proposal.eaten_at_utc,
-            food.name,
-            food.calories_per_100g,
-            food.grams if food.servings is None else food.servings,
-            food.protein_per_100g,
-            food.fat_per_100g,
-            food.carbs_per_100g,
-            # A serving entry also takes the weight of one serving, when known.
-            *(
-                ()
-                if food.servings is None or food.grams is None
-                else (food.grams / food.servings,)
-            ),
+            [(food.name, food_totals(food)) for food in analysis.foods],
+            analysis.weight_kg,
         )
-        for food in analysis.foods
-    ]
-    weight = (
-        await _call(
-            database.add_weight, user_id, proposal.eaten_at_utc, analysis.weight_kg
-        )
-        if analysis.weight_kg is not None
-        else None
+    except Exception:
+        proposal.state = OPEN
+        logger.exception("Food proposal could not be saved user_id=%s", user_id)
+        await _answer(query, PHOTO_SAVE_FAILED_TEXT, show_alert=True)
+        return
+    proposal.close(SAVED)
+    await _answer(query)
+    await _show_saved(
+        query, database, user_id, list(entries), weight, database.now_epoch()
     )
-    await _show_saved(query, database, user_id, entries, weight, database.now_epoch())
 
 
 async def _show_saved(
@@ -3083,8 +3194,8 @@ async def _show_saved(
     weight: Optional[WeightRecord],
     issued_at: int,
 ) -> None:
-    """Show what a confirmed proposal put in the diary, with today's progress."""
-    progress = [await _today_progress(database, user_id)] if entries else []
+    """Show what a confirmed proposal put in the diary, with the day's progress."""
+    progress = await _saved_progress(database, user_id, entries)
     if weight is not None:
         progress.append(await _weight_summary(database, user_id) or "")
     await _edit(
@@ -3092,6 +3203,20 @@ async def _show_saved(
         saved_text(entries, weight, "\n".join(line for line in progress if line)),
         reply_markup=saved_keyboard(entries, weight, issued_at),
     )
+
+
+async def _saved_progress(
+    database: Database, user_id: int, entries: list[FoodEntry]
+) -> list[str]:
+    """Progress of each day the entries are on: usually one, not always today."""
+    timezone_name = await _call(database.get_timezone, user_id)
+    if timezone_name is None:
+        return []
+    by_day = {local_date(e.eaten_at_utc, timezone_name): e for e in entries}
+    return [
+        await _entry_day_progress(database, user_id, by_day[day])
+        for day in sorted(by_day)
+    ]
 
 
 async def _remove_saved_item(
@@ -3159,8 +3284,8 @@ async def handle_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> No
     ):
         try:
             await update.effective_message.reply_text(
-                "The response could not be completed. Send /start to show the current "
-                "step or return to the menu before entering more data."
+                "Не удалось ответить. Отправьте /start — покажу текущий шаг или меню, "
+                "затем продолжайте."
             )
         except TelegramError:
             logger.warning(
@@ -3412,7 +3537,9 @@ async def _user_link(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> str:
 
 async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Admin-only list of everyone who has used the bot; hidden from others."""
-    if update.effective_user is None or update.effective_user.id != ADMIN_USER_ID:
+    if update.effective_user is None or not _is_admin(
+        context, update.effective_user.id
+    ):
         await unknown_command(update, context)
         return
     if not await _require_private(update) or update.effective_message is None:
@@ -3438,6 +3565,10 @@ async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
 
 
+def _entries_text(count: int) -> str:
+    return f"{count} {plural(count, 'запись', 'записи', 'записей')}"
+
+
 async def _send_export(turn: Turn, timezone_name: str) -> None:
     """Send the user's whole history, food and weight, as CSV files."""
     database = turn.database
@@ -3445,7 +3576,7 @@ async def _send_export(turn: Turn, timezone_name: str) -> None:
     weights = await _call(database.all_weights, turn.user_id)
     if not entries and not weights:
         await turn.message.reply_text(
-            "There is nothing to export yet.", reply_markup=SETTINGS_KEYBOARD
+            "Экспортировать пока нечего.", reply_markup=SETTINGS_KEYBOARD
         )
         return
     stamp = local_date(database.now_epoch(), timezone_name).isoformat()
@@ -3453,13 +3584,19 @@ async def _send_export(turn: Turn, timezone_name: str) -> None:
         await turn.message.reply_document(
             document=food_csv(entries, timezone_name),
             filename=f"food-all-{stamp}.csv",
-            caption=f"Food diary: {len(entries)} entries. Times are {timezone_name}.",
+            caption=(
+                f"Дневник питания: {_entries_text(len(entries))}. Время — "
+                f"{timezone_name}."
+            ),
         )
     if weights:
         await turn.message.reply_document(
             document=weight_csv(weights, timezone_name),
             filename=f"weight-all-{stamp}.csv",
-            caption=f"Weight: {len(weights)} measurements.",
+            caption=(
+                f"Вес: {len(weights)} "
+                f"{plural(len(weights), 'измерение', 'измерения', 'измерений')}."
+            ),
         )
 
 
@@ -3469,7 +3606,7 @@ async def _send_period_export(
     """Send the food entries of the day, week or month a screen was showing."""
     timezone_name = await _call(database.get_timezone, user_id)
     if timezone_name is None:
-        await message.reply_text("Set your timezone first with /updatetimezone.")
+        await message.reply_text(SET_TIMEZONE_FIRST)
         return
     if action.period == "day" and action.day is not None:
         bounds = day_bounds(action.day, timezone_name)
@@ -3486,12 +3623,12 @@ async def _send_period_export(
         database.export_entries, user_id, bounds.start_utc, bounds.end_utc
     )
     if not entries:
-        await message.reply_text("There are no food entries to export for that period.")
+        await message.reply_text("За этот период записей нет.")
         return
     await message.reply_document(
         document=food_csv(entries, timezone_name),
         filename=f"food-{label}.csv",
-        caption=f"{len(entries)} entries. Times are {timezone_name}.",
+        caption=f"{_entries_text(len(entries))}. Время — {timezone_name}.",
     )
 
 
@@ -3512,19 +3649,19 @@ async def miniapp_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 def _reminder_confirmation(settings: NotificationSettings, now_utc: int) -> str:
     if settings.reminder_minute is None:
-        return "Evening reminder turned off."
+        return REMINDER_TURNED_OFF
     when = minute_text(settings.reminder_minute)
     zone = settings.timezone or "UTC"
     today = local_date(now_utc, zone)
     starts = (
-        "tomorrow"
+        "завтра"
         if settings.reminder_sent_day is not None
         and settings.reminder_sent_day >= today
-        else "today"
+        else "сегодня"
     )
     return (
-        f"Evening reminder set for {when} ({zone}), starting {starts}. "
-        "It is sent only on days with nothing logged."
+        f"Вечернее напоминание включено: в {when} ({zone}), первый раз — {starts}. "
+        "Придёт, только если за день нет записей."
     )
 
 
@@ -3545,7 +3682,7 @@ async def _handle_notify_action(
     """Reminder settings panel: show it, or apply one of its buttons."""
     timezone_name = await _call(database.get_timezone, user_id)
     if timezone_name is None:
-        await _edit(query, "Timezone setup is required.")
+        await _edit(query, "Сначала укажите часовой пояс.")
         await _start_with_prompt(
             database,
             user_id,
@@ -3574,26 +3711,67 @@ async def _handle_notify_action(
     note = ""
     if kind == "notify_reminder_off":
         settings = await _call(database.set_reminder, user_id, None, now)
-        note = "Evening reminder turned off."
+        note = REMINDER_TURNED_OFF
     elif kind in {"notify_weekly_on", "notify_weekly_off"}:
         enabled = kind == "notify_weekly_on"
         settings = await _call(database.set_weekly_summary, user_id, enabled, now)
-        note = "Weekly summary turned off."
+        note = "Итоги недели выключены."
         if enabled and settings.summary_sent_week is not None:
             first = settings.summary_sent_week + timedelta(days=14)
             note = (
-                "Weekly summary turned on. The first one arrives on "
-                f"{first:%a} {first.day} {first:%b} at "
+                f"Итоги недели включены. Первые придут в {weekday_text(first)}, в "
                 f"{minute_text(WEEKLY_SUMMARY_MINUTE)}."
             )
     else:
-        await _edit(query, "This action is invalid or has expired.")
+        await _edit(query, ACTION_EXPIRED)
         return
     await _edit(
         query,
         f"{note}\n\n{reminder_settings_text(settings)}",
         reply_markup=InlineKeyboardMarkup(reminder_settings_rows(settings)),
     )
+
+
+def _commands(miniapp: bool) -> list[BotCommand]:
+    """What Telegram lists in the bot's command menu."""
+    commands = [
+        BotCommand("start", "Меню и текущий шаг"),
+        BotCommand("add", "Записать еду: /add овсянка 370 60"),
+        BotCommand("weight", "Записать вес"),
+    ]
+    if miniapp:
+        commands.append(BotCommand("app", "Открыть приложение с дневником"))
+    return commands + [
+        BotCommand("health", "Перенос в Apple Health"),
+        BotCommand("updatetimezone", "Сменить часовой пояс"),
+        BotCommand("cancel", "Отменить текущий ввод"),
+    ]
+
+
+async def _register_commands(application: Application) -> None:
+    """Publish the command menu; without it the bot works all the same."""
+    commands = _commands(bool(application.bot_data.get("miniapp_url")))
+    try:
+        await application.bot.set_my_commands(commands)
+    except Exception:
+        logger.warning("Bot commands could not be registered", exc_info=True)
+    admin_id = application.bot_data.get("admin_user_id")
+    if admin_id is None:
+        return
+    try:
+        # Refused until the admin has opened a chat with the bot.
+        await application.bot.set_my_commands(
+            [*commands, BotCommand("users", "Список пользователей")],
+            scope=BotCommandScopeChat(admin_id),
+        )
+    except Exception:
+        logger.warning("Admin commands could not be registered", exc_info=True)
+
+
+async def _start_background_work(application: Application) -> None:
+    """post_init hook. Reminders first: they must not wait for Telegram."""
+    await start_notifier(application)
+    await _register_commands(application)
 
 
 async def _stop_background_work(application: Application) -> None:
@@ -3617,7 +3795,7 @@ def build_application(
         .write_timeout(30.0)
         .pool_timeout(10.0)
         .concurrent_updates(False)
-        .post_init(start_notifier)
+        .post_init(_start_background_work)
         .post_stop(_stop_background_work)
         .build()
     )
@@ -3629,6 +3807,13 @@ def build_application(
         settings.photo_effort,
         settings.anthropic_workspace_id,
     )
+    application.bot_data["admin_user_id"] = settings.admin_user_id
+    application.bot_data["ai_user_ids"] = settings.ai_user_ids
+    if settings.anthropic_api_key and not settings.ai_user_ids:
+        logger.warning(
+            "ANTHROPIC_API_KEY is set, but neither AI_USER_IDS nor ADMIN_USER_ID "
+            "is: food recognition is off for everyone"
+        )
     new_messages = filters.UpdateType.MESSAGE
     application.add_handler(
         CommandHandler("health", health_command, filters=new_messages)

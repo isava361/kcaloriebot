@@ -64,9 +64,11 @@ partial/unknown macro indicators, and these workflows:
   unchanged default values, so a lost response can be retried after a reload.
 - View 7 days ending on the selected date, or its calendar month (through today
   for the current month), with daily calorie bars. Missing days remain missing;
-  the calorie average uses only days with entries. Tap a bar to open that day.
+  the averages use only days with entries. Tap a bar to open that day.
 - Record, correct and delete weight measurements. The journal shows measurements
-  through the selected day, a 30-day chart of daily means, and means of all
+  through the selected day, a chart of daily means over 30, 90 or 365 days with
+  a smoothed trend (a new measurement counts more after a longer gap, and the
+  trend starts from measurements before the chart), and means of all
   measurements in the last 7 days and preceding 7 days. The chart's bars span
   the range shown, padded by at least 0.5 kg on each side and labelled with
   that scale, so a few hundred grams are visible; a single measurement sits
@@ -94,6 +96,59 @@ both processes, or with a double tap, updates one favorite. The frontend has
 no build step. The bot still works when the
 optional web server is disabled.
 
+## API for quick logging, AI and settings
+
+All routes are under `/api`, need the same Telegram authorization, and answer
+errors as `{"error": "<Russian text>"}`. Mutations take an `Idempotency-Key`.
+
+| Route | Purpose |
+| --- | --- |
+| `GET foods?q=` | The user's own foods, one per name: recipe, else favorite, else diary. Often and recently used ones first; the amount is the one logged last. |
+| `PATCH`, `DELETE favorites/{id}` | Edit or delete a favorite by its `version`. One that a recipe publishes answers 409: edit the recipe. Changing the unit ends a bot dialog waiting for an amount of that favorite. |
+| `POST entries/batch` | Up to 30 foods and an optional weight at one time, all or nothing. |
+| `POST entries/copy` | Repeat up to 100 entries on another day at the same local time; a time still ahead today becomes now. |
+| `GET products/{barcode}` | One product from Open Food Facts by 8-14 digits. Leading zeros are normalized (UPC-A and EAN-13 are the same product); check digits are not verified. Cached for a day, unknown codes for an hour; at most 12 upstream requests a minute in total and 8 per user (Open Food Facts allows 15). `FOOD_SEARCH=off` disables it too. |
+| `POST analysis`, `GET`/`DELETE analysis/{id}`, `POST analysis/{id}/correct` | Recognize food in photos or a description; see below. |
+| `GET settings`, `PUT profile` | Timezone, reminder time, weekly summary, body profile, goals. |
+| `GET goal-plan` | A suggested calorie and macro goal; nothing changes until it is saved as a goal. |
+| `POST export` | Sends the diary and weights as CSV files to the user's own chat with the bot, at most 3 times in 10 minutes. The user must have started the bot and not blocked it. |
+
+**Goal plan.** The formula is Mifflin-St Jeor times an activity factor. With at
+least 14 fully logged days spread over the last 28, and at least three days with
+a weight at both ends of that period, the expenditure is instead measured from
+the average intake and the weight trend, at most 25% above the formula; a result
+more than 25% below it means food was left out, so the formula is used. Limits, each
+explained in the plan's notes: adults only, at most 1% of body weight a week, a
+deficit of at most 25% (surplus 20%) of the expenditure, never below 1200 kcal
+for women or 1500 for men, and no weight loss that starts or within four weeks
+ends below a BMI of 18.5. It is an estimate, not medical advice.
+
+### Food recognition in the Mini App
+
+The web server calls Claude itself, so **the web service needs
+`ANTHROPIC_API_KEY`** (and `ANTHROPIC_WORKSPACE_ID`, `PHOTO_MODEL`,
+`PHOTO_EFFORT` when the bot uses them) in its own environment. The unit below
+reads the same `/etc/kcaloriebot.env` as the bot, so nothing has to be added
+there unless the web service has a separate file; restart it after a change.
+Only the accounts in `AI_USER_IDS` (by default just `ADMIN_USER_ID`) may use it;
+for others the diary answers `"ai": false` and the routes answer 403.
+
+An analysis may take minutes, so `POST /api/analysis` answers 202 with an ID at
+once and the page polls it. A user can run two at a time. Photos are accepted as
+JPEG, PNG, WebP or GIF by their actual content, up to 10 of 5 MB each and 20 MB
+together; only this route reads more than 64 KiB, and only after checking that
+the user may use it. A retry with the same `Idempotency-Key` returns the same
+analysis and is not paid twice. After a failed correction the analysis is
+`ready` again with the previous result, and `error` says what happened.
+Jobs and photos live in the server's memory only, for an hour after the last
+change and within 100 MB; restarting the service forgets them. What was sent and
+recognized is never logged. The description, photos and the user's own food list
+go to Anthropic; nothing is saved to the diary until the user confirms.
+
+**An existing deployment must change its proxy**: with the `16k` limit used so
+far Nginx rejects photos with 413 before they reach the application. See
+[Allow photo uploads](#allow-photo-uploads).
+
 ## Local run
 
 ```bash
@@ -119,8 +174,8 @@ committed but lost response, draft recovery, editing, edit conflicts, undo,
 theme changes, statistics, the weight chart's scale and an expired session:
 
 ```bash
-npm install --prefix data/ui-check --no-save playwright
-data/ui-check/node_modules/.bin/playwright install chromium
+npm ci
+npx playwright install chromium
 RUN_MINIAPP_UI=1 python -m unittest tests.test_miniapp_ui -v
 ```
 
@@ -132,7 +187,7 @@ also verify keyboard, back gestures and theme switching on a real phone.
 To run the same flow in WebKit with mobile viewport emulation:
 
 ```bash
-data/ui-check/node_modules/.bin/playwright install webkit
+npx playwright install webkit
 RUN_MINIAPP_UI=1 MINIAPP_BROWSER=webkit python -m unittest tests.test_miniapp_ui -v
 ```
 
@@ -394,6 +449,14 @@ Web читает статику в память при запуске, поэт�
 Nginx reload — после изменения его конфигурации. Повторно выпускать сертификаты
 при каждом деплое не нужно.
 
+**Один раз при переходе на версию с распознаванием еды в Mini App:** действующая
+настройка Nginx не пропустит фото — `client_max_body_size 16k` вернёт `413`.
+Добавь блок `location = /api/analysis` из раздела
+[Allow photo uploads](#allow-photo-uploads) в тот `server`, который обслуживает
+HTTPS, затем `sudo nginx -t && sudo systemctl reload nginx`. `ANTHROPIC_API_KEY`
+и `AI_USER_IDS` должны быть в EnvironmentFile web-сервиса; если он общий с ботом,
+достаточно перезапуска.
+
 ### 4. Если снова мешают Nginx или сертификаты
 
 В нашей диагностике `nginx -t` проходил, а reload не применял изменения: Nginx
@@ -626,6 +689,9 @@ server {
 }
 ```
 
+For food recognition from photos also add the block from
+[Allow photo uploads](#allow-photo-uploads).
+
 If IPv6 is disabled on the server, omit `listen [::]:80;`. Enable this new site
 once, validate the whole Nginx configuration, and reload only if validation
 succeeds:
@@ -645,6 +711,35 @@ instead of adding a duplicate.
 The `location /` block proxies both the frontend and API. It preserves Telegram's
 Authorization header and disables inherited proxy caching for this app. See
 the [Nginx proxy module reference](https://nginx.org/en/docs/http/ngx_http_proxy_module.html).
+
+##### Allow photo uploads
+
+Photos are sent to `/api/analysis` only, so only that path needs a larger limit.
+Add this next to `location /`, in the `server` block that serves HTTPS (after
+Certbot, the one with `listen 443 ssl`); keep `client_max_body_size 16k;` for
+everything else. The proxy settings are repeated because a `location` does not
+take them from another one; use the same upstream port as in `location /`:
+
+```nginx
+    location = /api/analysis {
+        client_max_body_size 30m;
+        # Hand the upload over as it arrives: the application refuses users
+        # without access at once, and photos are not written to Nginx's disk.
+        proxy_request_buffering off;
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Authorization $http_authorization;
+        proxy_cache off;
+        proxy_intercept_errors off;
+    }
+```
+
+Then `sudo nginx -t && sudo systemctl reload nginx`. Ten photos of 20 MB in
+total take about 28 MB as sent. Caddy has no such limit by default.
 
 #### 3. Enable HTTPS
 
@@ -937,8 +1032,9 @@ saved as a draft first, and a submission rejected this way keeps its draft and
 its pending request key, so after reopening, «Продолжить» restores the form and
 the retry cannot create a duplicate.
 
-The server limits request bodies to 64 KiB and exposes only the explicitly listed
-static files, including the Apple Health setup guide.
+The server limits request bodies to 64 KiB, except for photos sent to
+`/api/analysis`, and exposes only the HTML, JS, CSS, SVG, WASM and TXT files
+lying directly in `kcaloriebot/static`, including the Apple Health setup guide.
 API responses disable caching. The bot token stays on the server; access logs
 are disabled. Do not configure a reverse proxy to log Authorization headers.
 The database keeps the same owner checks and nutrition validation as the bot.
@@ -962,7 +1058,8 @@ Authenticated API responses and errors use `Cache-Control: no-store`. Public
 HTML/CSS/JS use `no-cache` with content-hash ETags: unchanged files return 304,
 and a restart after deployment provides new validators. `no-cache` permits
 storage but requires validation. The CSP retains inline styles for Telegram
-theme/viewport integration; inline scripts remain disallowed.
+theme/viewport integration; inline scripts remain disallowed. When the static
+files include WebAssembly, `script-src` also allows compiling it.
 
 See the official [Telegram Mini Apps documentation](https://core.telegram.org/bots/webapps)
 for launch buttons and the `initData` verification protocol.

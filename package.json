@@ -1,1 +1,8 @@
-{}
+{
+  "name": "kcaloriebot",
+  "private": true,
+  "description": "Development only: the browser test of the Mini App.",
+  "devDependencies": {
+    "playwright": "1.63.0"
+  }
+}

@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from dataclasses import replace
+from dataclasses import astuple, replace
 from datetime import date
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, Optional
 
 from .domain import (
     UNIT_100G,
@@ -45,9 +45,10 @@ from .domain import (
     stored_date,
     validate_macro_sum,
 )
+from .goal_plan import BodyProfile
 
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 # The favorite_foods and sessions nutrition columns keep their historical
 # *_per_100g names; for unit = 'serving' rows they hold per-serving values.
@@ -341,6 +342,37 @@ def _upgrade_v10_to_v11(connection: sqlite3.Connection) -> None:
 # --- end v10 -> v11 --------------------------------------------------------
 
 
+# --- v11 -> v12: body profile for the goal calculator ----------------------
+# What the Mini App needs to suggest a calorie goal: either all six are set or
+# none is (set_body_profile writes them together). The weight itself comes from
+# the weight log. Existing columns are skipped, as in v10 -> v11.
+_V12_USER_COLUMNS = {
+    "body_sex": "TEXT NULL CHECK (body_sex IS NULL OR body_sex IN ('male', 'female'))",
+    "body_birth_year": "INTEGER NULL CHECK (body_birth_year IS NULL "
+    "OR body_birth_year BETWEEN 1900 AND 2200)",
+    "body_height_cm": "REAL NULL CHECK (body_height_cm IS NULL "
+    "OR (body_height_cm >= 50 AND body_height_cm <= 300))",
+    "body_activity": "TEXT NULL CHECK (body_activity IS NULL OR body_activity IN "
+    "('sedentary', 'light', 'moderate', 'high', 'very_high'))",
+    "body_target": "TEXT NULL CHECK (body_target IS NULL "
+    "OR body_target IN ('lose', 'keep', 'gain'))",
+    "body_rate_kg_week": "REAL NULL CHECK (body_rate_kg_week IS NULL "
+    "OR (body_rate_kg_week >= 0 AND body_rate_kg_week <= 1))",
+}
+
+
+def _upgrade_v11_to_v12(connection: sqlite3.Connection) -> None:
+    """Runs inside the caller's write transaction, like every migration step."""
+    existing = {row[1] for row in connection.execute("PRAGMA table_info(users)")}
+    for column, definition in _V12_USER_COLUMNS.items():
+        if column not in existing:
+            connection.execute(f"ALTER TABLE users ADD COLUMN {column} {definition}")
+    connection.execute("PRAGMA user_version = 12")
+
+
+# --- end v11 -> v12 --------------------------------------------------------
+
+
 def name_filter(query: str, column: str) -> tuple[str, list[str]]:
     """SQL matching every word fragment of query in a casefolded name column,
     in any order; SQL wildcards in the query stay literal."""
@@ -525,6 +557,8 @@ class Database:
             connection.execute("PRAGMA user_version = 10")
         elif version == 10:
             _upgrade_v10_to_v11(connection)
+        elif version == 11:
+            _upgrade_v11_to_v12(connection)
         else:
             raise RuntimeError(
                 f"Unsupported database schema version {version}; expected {SCHEMA_VERSION}."
@@ -1525,6 +1559,49 @@ class Database:
             )
         return FoodEntry(entry_id, user_id, eaten_at_utc, clean_name, totals)
 
+    def log_meal(
+        self,
+        user_id: int,
+        at_utc: int,
+        foods: Iterable[tuple[Optional[str], NutritionTotals]],
+        weight_kg: Optional[float] = None,
+    ) -> tuple[tuple[FoodEntry, ...], Optional[WeightRecord]]:
+        """Log several foods and an optional weighing, all or nothing.
+
+        ``foods`` are (name, totals) pairs, with the totals already scaled to
+        the amount eaten (see scale_per_100 and scale_per_serving).
+        """
+        items = [
+            (None if name is None else normalize_food_name(name), totals)
+            for name, totals in foods
+        ]
+        if weight_kg is not None:
+            check_weight_kg(weight_kg)
+        self.ensure_user(user_id)
+        weight = None
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            entries = tuple(
+                FoodEntry(
+                    self._insert_entry(connection, user_id, at_utc, name, totals),
+                    user_id,
+                    at_utc,
+                    name,
+                    totals,
+                )
+                for name, totals in items
+            )
+            if weight_kg is not None:
+                cursor = connection.execute(
+                    """
+                    INSERT INTO weights(user_id, measured_at_utc, weight_kg)
+                    VALUES (?, ?, ?)
+                    """,
+                    (user_id, at_utc, weight_kg),
+                )
+                weight = WeightRecord(int(cursor.lastrowid), user_id, at_utc, weight_kg)
+        return entries, weight
+
     def log_favorite(
         self, user_id: int, favorite_id: int, amount: float, eaten_at_utc: int
     ) -> FoodEntry:
@@ -1562,7 +1639,9 @@ class Database:
         if entry is None:
             raise NotFound("Food entry not found")
         if entry.name is None:
-            raise ValidationError("Name the entry first so it can become a favorite.")
+            raise ValidationError(
+                "Сначала дайте записи название — без него в избранное не сохранить."
+            )
         unit, calories, protein, fat, carbs = per_unit_from_totals(entry.nutrition)
         serving_grams = None
         if unit == UNIT_SERVING and entry.nutrition.grams is not None:
@@ -2214,6 +2293,46 @@ class Database:
         )
         return Page(items, offset, offset > 0, len(days) > offset + limit)
 
+    # --- Body profile --------------------------------------------------------
+
+    def get_body_profile(self, user_id: int) -> Optional[BodyProfile]:
+        columns = ", ".join(_V12_USER_COLUMNS)
+        with self._connect() as connection:
+            row = connection.execute(
+                f"SELECT {columns} FROM users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+        if row is None or any(value is None for value in tuple(row)):
+            return None
+        return BodyProfile(*tuple(row))
+
+    def set_body_profile(
+        self,
+        user_id: int,
+        body: Optional[BodyProfile],
+        now_utc: Optional[int] = None,
+    ) -> None:
+        """Save the data the goal calculator uses, or forget it with None."""
+        now = self.now_epoch() if now_utc is None else now_utc
+        values = (None,) * len(_V12_USER_COLUMNS) if body is None else astuple(body)
+        assignments = ", ".join(f"{column} = ?" for column in _V12_USER_COLUMNS)
+        with self._connect() as connection:
+            cursor = connection.execute(
+                f"UPDATE users SET {assignments}, updated_at_utc = ? WHERE user_id = ?",
+                (*values, now, user_id),
+            )
+            if cursor.rowcount != 1:
+                raise NotFound("User not found")
+
+    def favorite_recipes(self, user_id: int) -> dict[int, int]:
+        """Which favorites are published by a recipe: {favorite_id: recipe_id}."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT favorite_id, recipe_id FROM recipes "
+                "WHERE user_id = ? AND favorite_id IS NOT NULL",
+                (user_id,),
+            ).fetchall()
+        return {row["favorite_id"]: row["recipe_id"] for row in rows}
+
     # --- Reminders and weekly summaries ------------------------------------
 
     _NOTIFICATION_COLUMNS = (
@@ -2268,7 +2387,7 @@ class Database:
         now: int,
     ) -> NotificationSettings:
         if minute is not None and not 0 <= minute < 24 * 60:
-            raise ValidationError("Reminder time must be between 00:00 and 23:59.")
+            raise ValidationError("Время напоминания: от 00:00 до 23:59.")
         current = self._read_notifications(connection, user_id)
         sent_day = current.reminder_sent_day
         if minute is not None and current.timezone is not None:
