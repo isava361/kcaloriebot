@@ -476,8 +476,8 @@ class AnalysisApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.result(job_id))["status"], "ready")
         await self.call("POST", path, {"text": "другое"}, key=key, status=409)
 
-        await self.call("POST", path, {"text": "без масла"}, status=202)
         with self.assertLogs("kcaloriebot.analysis_jobs", logging.WARNING):
+            await self.call("POST", path, {"text": "без масла"}, status=202)
             failed = await self.result(job_id)
         # Still ready to save, and the error says the correction was lost.
         self.assertEqual(failed["status"], "ready")

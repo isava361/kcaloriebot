@@ -100,7 +100,8 @@ STATIC_TYPES = {
     ".wasm": "application/wasm",
     ".txt": "text/plain",
 }
-# Offered in the settings; any other IANA name is accepted as well.
+# Offered in the settings; any other IANA name is accepted as well. Current names
+# only: Ubuntu ships the old ones, such as Europe/Kiev, in a separate package.
 COMMON_TIMEZONES = (
     "Europe/Kaliningrad",
     "Europe/Moscow",
@@ -115,7 +116,7 @@ COMMON_TIMEZONES = (
     "Asia/Magadan",
     "Asia/Kamchatka",
     "Europe/Minsk",
-    "Europe/Kiev",
+    "Europe/Kyiv",
     "Europe/Chisinau",
     "Asia/Tbilisi",
     "Asia/Yerevan",

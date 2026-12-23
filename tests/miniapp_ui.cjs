@@ -45,7 +45,8 @@ const text = (page, selector) => page.locator(selector).textContent();
 const mainButton = page => page.evaluate(() => Telegram.WebApp.MainButton.click());
 const backButton = page => page.evaluate(() => Telegram.WebApp.BackButton.click());
 const hidden = (page, id) => page.locator(`#${id}`).waitFor({state:'hidden'});
-const shown = (page, id) => page.locator(`#${id}`).waitFor({state:'visible'});
+// A sheet that is still fading out is visible, but no longer open.
+const shown = (page, id) => page.locator(`#${id}:is([open], :not(dialog))`).waitFor({state:'visible'});
 const idle = page => page.waitForFunction(() => document.getElementById('entries').getAttribute('aria-busy') === 'false');
 const count = (page, selector, number) => page.waitForFunction(([selector, number]) => document.querySelectorAll(selector).length === number, [selector, number]);
 const field = (page, name) => page.locator(`#food-form [name=${name}]`);
